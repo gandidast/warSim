@@ -1,0 +1,11 @@
+[package]
+name = "warsim-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+glam.workspace = true
+rayon.workspace = true
+serde.workspace = true
+ron.workspace = true

@@ -1,0 +1,41 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/warsim-core",
+    "crates/warsim-mapgen",
+    "crates/warsim-render",
+    "crates/warsim-app",
+    "crates/warsim-launcher",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+warsim-core = { path = "crates/warsim-core" }
+warsim-mapgen = { path = "crates/warsim-mapgen" }
+warsim-render = { path = "crates/warsim-render" }
+
+wgpu = "30.0"
+winit = "0.30.13"
+egui = { version = "0.38.1", features = ["default_fonts"] }
+egui-wgpu = "0.38.1"
+egui-winit = "0.38.1"
+glam = "0.34"
+bytemuck = { version = "1.25", features = ["derive"] }
+pollster = "1.0"
+rayon = "1.12"
+serde = { version = "1", features = ["derive"] }
+ron = "0.12"
+image = { version = "0.25", default-features = false, features = ["png"] }
+log = "0.4"
+env_logger = "0.11"
+
+[profile.dev.package."*"]
+opt-level = 2
+
+[profile.release]
+opt-level = 3
+lto = "thin"

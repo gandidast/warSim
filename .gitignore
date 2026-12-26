@@ -1,0 +1,10 @@
+/target/
+/dist/
+release_config.local.ps1
+launcher_config.ron
+data/presets/custom_teams.ron
+screenshots/
+*.zip.part
+game/
+game_staging/
+game_backup/

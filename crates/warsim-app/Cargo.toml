@@ -1,0 +1,23 @@
+[package]
+name = "warsim-app"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "warsim-app"
+path = "src/main.rs"
+
+[dependencies]
+warsim-core.workspace = true
+warsim-mapgen.workspace = true
+warsim-render.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
+egui-winit.workspace = true
+glam.workspace = true
+pollster.workspace = true
+log.workspace = true
+env_logger.workspace = true
