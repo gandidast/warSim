@@ -10,6 +10,7 @@ path = "src/main.rs"
 
 [dependencies]
 warsim-core.workspace = true
+warsim-net.workspace = true
 warsim-mapgen.workspace = true
 warsim-render.workspace = true
 wgpu.workspace = true

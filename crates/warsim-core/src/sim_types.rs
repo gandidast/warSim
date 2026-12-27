@@ -1,6 +1,124 @@
-use crate::map::{Biome, HomebaseSite, MapData};
+use crate::map::{Biome, HomebaseSite, MapData, MapType};
 use crate::nation::{NationId, UnitArchetype};
+use crate::roster::TeamRoster;
 use serde::{Deserialize, Serialize};
+
+pub const MAX_PLAYERS: usize = 4;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
+pub struct PlayerId(pub u8);
+
+pub const PLAYER_ACCENT_COLORS: [[f32; 3]; MAX_PLAYERS] = [
+    [0.95, 0.78, 0.20], // P0: Gold / Brass
+    [0.90, 0.25, 0.24], // P1: Crimson Red
+    [0.24, 0.74, 0.96], // P2: Tactical Cyan-Blue
+    [0.28, 0.84, 0.48], // P3: Emerald Green
+];
+
+#[inline]
+pub fn player_color(id: PlayerId) -> [f32; 3] {
+    PLAYER_ACCENT_COLORS[(id.0 as usize) % MAX_PLAYERS]
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct MatchRules {
+    pub mission_mode: MissionMode,
+    pub biome: Biome,
+    pub map_type: MapType,
+    pub map_size: MapSizePreset,
+    pub scale: BattleScale,
+    pub seed: u64,
+    pub weather_pref: WeatherPreference,
+    pub lighting_preset_idx: u8,
+    pub fog_of_war: bool,
+    pub enable_bp_economy: bool,
+    pub starting_cp: f32,
+    pub cp_income_mult: f32,
+    pub vp_limit: f32,
+    pub match_duration_min: u16,
+    pub allow_custom_rosters: bool,
+    pub tech_unlocked_start: u8,
+}
+
+impl Default for MatchRules {
+    fn default() -> Self {
+        Self {
+            mission_mode: MissionMode::Conquest,
+            biome: Biome::CentralEuropeSummer,
+            map_type: MapType::RiverValley,
+            map_size: MapSizePreset::Km4,
+            scale: BattleScale::Medium,
+            seed: 42,
+            weather_pref: WeatherPreference::Dynamic,
+            lighting_preset_idx: 0,
+            fog_of_war: true,
+            enable_bp_economy: true,
+            starting_cp: 250.0,
+            cp_income_mult: 1.0,
+            vp_limit: 1000.0,
+            match_duration_min: 20,
+            allow_custom_rosters: true,
+            tech_unlocked_start: 0,
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct PlayerSlotConfig {
+    pub id: PlayerId,
+    pub active: bool,
+    pub name: String,
+    pub nation: NationId,
+    pub team: u8,
+    pub color: [f32; 3],
+    pub is_ai: bool,
+    pub ai_difficulty: AiDifficulty,
+    pub ready: bool,
+    pub roster: TeamRoster,
+    pub roster_name: String,
+}
+
+impl PlayerSlotConfig {
+    pub fn empty(id: PlayerId, nation: NationId, team: u8) -> Self {
+        Self {
+            id,
+            active: false,
+            name: format!("Slot {}", id.0 + 1),
+            nation,
+            team,
+            color: player_color(id),
+            is_ai: false,
+            ai_difficulty: AiDifficulty::Medium,
+            ready: false,
+            roster: TeamRoster::empty(nation),
+            roster_name: "Ausgewogen".to_string(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SimPlayerState {
+    pub id: PlayerId,
+    pub name: String,
+    pub nation: NationId,
+    pub team: u8,
+    pub color: [f32; 3],
+    pub is_ai: bool,
+    pub ai_difficulty: AiDifficulty,
+    pub cp: f32,
+    pub cp_income_per_sec: f32,
+    pub vp: f32,
+    pub tech: TechTreeState,
+    pub airstrike_charges: u8,
+    pub drone_cooldown: f32,
+    pub initial_hp: f32,
+    pub strength_pct: f32,
+    pub kills: u32,
+    pub losses: u32,
+    pub homebase: HomebaseSite,
+    pub last_ai_airstrike: f32,
+    pub last_ai_econ: f32,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct UnitId(pub u32);
@@ -137,80 +255,68 @@ impl AiDifficulty {
 
     pub fn desc_de(self) -> &'static str {
         match self {
-            Self::Easy => "Ruhiger Gegner (0,68× BP, keine Luftschläge, langsamere Reaktion) — ideal zum Einstieg.",
-            Self::Medium => "Ausgewogene Taktik (1,0× BP, Standard-Doktrin & Verstärkung).",
-            Self::Hard => "Clevere Verbundtaktik (1,25× BP, Flanken, Nebel-Rückzug, Drohnen, Minen & Luftschläge).",
-            Self::Extreme => "Aggressiver Kommandeur (1,50× BP, +120 Start-BP, schnelle Wellen, Fokusfeuer & Luftwaffe).",
-            Self::Hardcore => "Gnadenlose Veteranen-KI (1,85× BP, +200 Start-BP, maximale Welle, APS/Drohnen & Dauer-CAS).",
+            Self::Easy => "Ruhiger Gegner (0,78× BP, direkte Vorstöße, keine Luftschläge) — ideal zum Einstieg.",
+            Self::Medium => "Faires Budget (1,0× BP) — solide Verbundwaffen, FlaK-Schirm, Häuserkampf & Nebel-Rückzug.",
+            Self::Hard => "Faires Budget (1,0× BP) — Konter-Käufe, Schwerpunkt & Flanken, Konterbatterie, Waldrand-Hinterhalte & Drohnen.",
+            Self::Extreme => "Faires Budget (1,0× BP) — gesammelte Angriffswellen, Shoot-and-Scoot-Artillerie, Nebelwände, Stealth-Aufklärer & Luftlandungen.",
+            Self::Hardcore => "Faires Budget (1,0× BP) — Meister-Kommandeur: Bedrohungs-Heatmap, koordiniertes Drohne+Arty+CAS+Panzer-Timing & perfektes Mikro.",
         }
     }
 
     pub fn cp_income_mult(self) -> f32 {
         match self {
-            Self::Easy => 0.68,
-            Self::Medium => 1.00,
-            Self::Hard => 1.25,
-            Self::Extreme => 1.50,
-            Self::Hardcore => 1.85,
+            Self::Easy => 0.78,
+            Self::Medium | Self::Hard | Self::Extreme | Self::Hardcore => 1.00,
         }
     }
 
     pub fn start_cp_bonus(self) -> f32 {
-        match self {
-            Self::Easy => 0.0,
-            Self::Medium => 0.0,
-            Self::Hard => 60.0,
-            Self::Extreme => 120.0,
-            Self::Hardcore => 200.0,
-        }
+        0.0
     }
 
     pub fn ai_interval_sec(self) -> f32 {
         match self {
-            Self::Easy => 2.5,
-            Self::Medium => 1.5,
-            Self::Hard => 1.1,
-            Self::Extreme => 0.85,
-            Self::Hardcore => 0.65,
+            Self::Easy => 2.4,
+            Self::Medium => 1.45,
+            Self::Hard => 0.95,
+            Self::Extreme => 0.65,
+            Self::Hardcore => 0.45,
         }
     }
 
     pub fn econ_delay_sec(self) -> f32 {
         match self {
-            Self::Easy => 48.0,
-            Self::Medium => 25.0,
-            Self::Hard => 14.0,
-            Self::Extreme => 8.0,
-            Self::Hardcore => 3.0,
+            Self::Easy => 36.0,
+            Self::Medium => 18.0,
+            Self::Hard => 10.0,
+            Self::Extreme => 5.0,
+            Self::Hardcore => 2.0,
         }
     }
 
     pub fn econ_cd_mult(self) -> f32 {
         match self {
-            Self::Easy => 1.65,
-            Self::Medium => 1.0,
-            Self::Hard => 0.72,
-            Self::Extreme => 0.52,
-            Self::Hardcore => 0.38,
+            Self::Easy => 1.50,
+            Self::Medium => 1.00,
+            Self::Hard => 0.65,
+            Self::Extreme => 0.45,
+            Self::Hardcore => 0.30,
         }
     }
 
     pub fn unit_cap_mult(self) -> f32 {
         match self {
-            Self::Easy => 0.75,
-            Self::Medium => 1.0,
-            Self::Hard => 1.25,
-            Self::Extreme => 1.50,
-            Self::Hardcore => 1.80,
+            Self::Easy => 0.80,
+            Self::Medium | Self::Hard | Self::Extreme | Self::Hardcore => 1.00,
         }
     }
 
     pub fn retreat_hp_threshold(self) -> f32 {
         match self {
             Self::Easy => 0.25,
-            Self::Medium => 0.45,
-            Self::Hard => 0.52,
-            Self::Extreme => 0.55,
+            Self::Medium => 0.42,
+            Self::Hard => 0.50,
+            Self::Extreme => 0.54,
             Self::Hardcore => 0.58,
         }
     }
@@ -234,10 +340,10 @@ impl AiDifficulty {
     pub fn airstrike_cd_sec(self) -> f32 {
         match self {
             Self::Easy => 999.0,
-            Self::Medium => 60.0,
-            Self::Hard => 42.0,
-            Self::Extreme => 30.0,
-            Self::Hardcore => 22.0,
+            Self::Medium => 65.0,
+            Self::Hard => 45.0,
+            Self::Extreme => 34.0,
+            Self::Hardcore => 26.0,
         }
     }
 
@@ -247,6 +353,48 @@ impl AiDifficulty {
 
     pub fn uses_mines(self) -> bool {
         matches!(self, Self::Hard | Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_counter_buying(self) -> bool {
+        matches!(self, Self::Hard | Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_counter_battery(self) -> bool {
+        matches!(self, Self::Hard | Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_jet_micro(self) -> bool {
+        matches!(self, Self::Hard | Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_staged_waves(self) -> bool {
+        matches!(self, Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_shoot_and_scoot(self) -> bool {
+        matches!(self, Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_smoke_barrage(self) -> bool {
+        matches!(self, Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_stealth_scouting(self) -> bool {
+        matches!(self, Self::Extreme | Self::Hardcore)
+    }
+
+    pub fn uses_threat_avoidance(self) -> bool {
+        matches!(self, Self::Hardcore)
+    }
+
+    pub fn memory_duration_sec(self) -> f32 {
+        match self {
+            Self::Easy => 8.0,
+            Self::Medium => 18.0,
+            Self::Hard => 35.0,
+            Self::Extreme => 50.0,
+            Self::Hardcore => 70.0,
+        }
     }
 }
 
@@ -366,6 +514,8 @@ impl CommanderStance {
 pub struct CommanderTaskforce {
     pub id: TaskforceId,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub name: String,
     pub stance: CommanderStance,
     pub objective_xz: [f32; 2],
@@ -501,10 +651,14 @@ impl WeatherPreference {
 pub struct Minefield {
     pub id: u32,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub center: [f32; 2],
     pub radius_m: f32,
     pub charges: u8,
     pub spotted_by_enemy: bool,
+    #[serde(default)]
+    pub spotted_mask: u8,
 }
 
 fn default_drone_hp() -> f32 {
@@ -515,6 +669,8 @@ fn default_drone_hp() -> f32 {
 pub struct ReconDrone {
     pub id: u32,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub center: [f32; 2],
     pub pos: [f32; 3],
     pub yaw: f32,
@@ -530,6 +686,8 @@ pub struct ReconDrone {
 pub struct CounterBatteryPing {
     pub pos: [f32; 3],
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub timer: f32,
 }
 
@@ -693,7 +851,7 @@ impl TechTreeState {
     }
 
     pub fn armor_mult(&self) -> f32 {
-        if self.has_aps() { 1.12 } else { 1.0 }
+        if self.has_aps() { 1.05 } else { 1.0 }
     }
 
     pub fn optics_mult(&self) -> f32 {
@@ -802,6 +960,8 @@ impl MoraleState {
 pub struct TempBridge {
     pub id: u32,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub start: [f32; 2],
     pub end: [f32; 2],
     pub deck_y: f32,
@@ -848,6 +1008,8 @@ impl UnitOrder {
 pub struct Platoon {
     pub id: PlatoonId,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub name: String,
     pub role_summary: String,
     pub unit_ids: Vec<UnitId>,
@@ -858,6 +1020,8 @@ pub struct SimUnit {
     pub id: UnitId,
     pub platoon_id: PlatoonId,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub archetype: UnitArchetype,
     pub callsign: String,
     pub pos: [f32; 3],
@@ -941,9 +1105,15 @@ pub struct SimUnit {
     pub afterburner: f32,
     #[serde(default)]
     pub player_override: bool,
+    #[serde(default)]
+    pub spotted_mask: u8,
 }
 
 impl SimUnit {
+    #[inline]
+    pub fn is_spotted_for_team(&self, viewer_team: u8, owner_team: u8) -> bool {
+        owner_team == viewer_team || (self.spotted_mask & (1u8 << (viewer_team & 7))) != 0
+    }
     pub fn morale_state(&self) -> MoraleState {
         MoraleState::from_morale(self.morale)
     }
@@ -1006,6 +1176,8 @@ pub struct Projectile {
     pub target_pos: [f32; 3],
     pub shooter_id: UnitId,
     pub nation: NationId,
+    #[serde(default)]
+    pub owner: PlayerId,
     pub target_unit: Option<UnitId>,
     pub kind: ProjectileKind,
     pub pen_mm: f32,
@@ -1055,19 +1227,30 @@ pub struct CaptureZone {
     pub contested: bool,
     /// `-1.0` = full Russia, `0.0` = neutral, `+1.0` = full Germany.
     pub capture_progress: f32,
+    #[serde(default)]
+    pub owner_team: Option<u8>,
+    #[serde(default)]
+    pub owner_player: Option<PlayerId>,
+    #[serde(default)]
+    pub capturing_team: Option<u8>,
+    #[serde(default)]
+    pub capture_strength: f32,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CombatLogEntry {
     pub time_sec: f32,
     pub nation: Option<NationId>,
+    #[serde(default)]
+    pub owner: Option<PlayerId>,
     pub text: String,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum BattleOutcome {
     Ongoing,
     Victory(NationId),
+    TeamVictory { team: u8, label: String },
     Draw,
 }
 
@@ -1121,6 +1304,10 @@ pub struct SimHudView<'a> {
     pub sandbox_mode: bool,
     pub fog_of_war_enabled: bool,
     pub temp_bridges: &'a [TempBridge],
+    pub local_player_id: PlayerId,
+    pub players: &'a [SimPlayerState],
+    pub team_vp: [f32; MAX_PLAYERS],
+    pub is_multiplayer: bool,
 }
 
 #[inline]

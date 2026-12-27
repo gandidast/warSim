@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/warsim-core",
+    "crates/warsim-net",
     "crates/warsim-mapgen",
     "crates/warsim-render",
     "crates/warsim-app",
@@ -15,6 +16,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 warsim-core = { path = "crates/warsim-core" }
+warsim-net = { path = "crates/warsim-net" }
 warsim-mapgen = { path = "crates/warsim-mapgen" }
 warsim-render = { path = "crates/warsim-render" }
 

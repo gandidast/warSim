@@ -1,19 +1,28 @@
 mod menu_ui;
+mod mp_ui;
 mod ui;
 
 use menu_ui::{
     AppMode, CommandMode, ScreenBadgeHit, SkirmishSetup, UiAction, apply_tactical_theme,
     build_after_action, build_battle_hud, build_direct_control_hud, build_main_menu,
-    build_pause_menu, draw_sandbox_overlays,
+    build_pause_menu_ex, draw_mp_status_badge, draw_sandbox_overlays,
 };
+use mp_ui::{MpAction, MpUiState, QuickMpSetup, build_mp_browser, build_mp_lobby};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use ui::{CameraBookmark, SandboxToolMode, SandboxUiState, UiState, build_hud};
 use warsim_core::{
-    BattleOutcome, BattleScale, Biome, BuildingGrid, Era, FormationKind, MapData, MapSizePreset,
-    MapType, MissionMode, NationConfig, NationId, OrderMoveMode, SimWorld, TechUpgradeId, UnitId,
-    WeatherKind, WeatherPreference, check_los, compute_los_field, load_nation_from_file,
+    AiDifficulty, BattleOutcome, BattleScale, Biome, BuildingGrid, Era, FormationKind, MapData,
+    MapSizePreset, MapType, MatchRules, MissionMode, NationConfig, NationId, OrderMoveMode,
+    PlayerCommand, PlayerId, PlayerSlotConfig, SimWorld, TeamRoster, TechUpgradeId, UnitId,
+    WeatherKind, WeatherPreference, builtin_presets_for, check_los, compute_los_field,
+    load_nation_from_file,
+};
+use warsim_net::{
+    ClientEvent, ClientToHost, DEFAULT_GAME_PORT, DiscoveredLobby, HostEvent, LanBrowser,
+    LanClient, LanHost, LobbyState,
 };
 use warsim_mapgen::{MapGenConfig, generate_central_europe};
 use warsim_render::{
@@ -365,18 +374,22 @@ fn run_headless_screenshot(cli: &CliArgs) -> Result<(), String> {
                 w.minefields.push(warsim_core::Minefield {
                     id: 1,
                     nation: NationId::Germany,
+                    owner: warsim_core::PlayerId(0),
                     center: [tc[0] - 48.0, tc[1] + 22.0],
                     radius_m: 26.0,
                     charges: 4,
                     spotted_by_enemy: true,
+                    spotted_mask: 0x0F,
                 });
                 w.minefields.push(warsim_core::Minefield {
                     id: 2,
                     nation: NationId::Russia,
+                    owner: warsim_core::PlayerId(1),
                     center: [tc[0] + 68.0, tc[1] + 28.0],
                     radius_m: 26.0,
                     charges: 4,
                     spotted_by_enemy: true,
+                    spotted_mask: 0x0F,
                 });
                 w
             }
@@ -542,10 +555,28 @@ struct GpuState {
     minimap_tex: Option<egui::TextureHandle>,
 }
 
+enum NetSession {
+    None,
+    Host(LanHost),
+    Client {
+        client: LanClient,
+        local_slot: PlayerId,
+        lobby: Option<LobbyState>,
+    },
+}
+
 struct App {
     gpu: Option<GpuState>,
     mode: AppMode,
     setup: SkirmishSetup,
+    net_session: NetSession,
+    lan_browser: Option<LanBrowser>,
+    discovered_lobbies: Vec<DiscoveredLobby>,
+    mp_ui: MpUiState,
+    net_snapshot_accum: f32,
+    net_ping_accum: f32,
+    net_dc_accum: f32,
+    net_dc_fire_pending: (bool, bool),
     map: MapData,
     building_grid: BuildingGrid,
     camera: RtsCamera,
@@ -636,6 +667,14 @@ impl App {
             gpu: None,
             mode: AppMode::MainMenu,
             setup,
+            net_session: NetSession::None,
+            lan_browser: None,
+            discovered_lobbies: Vec::new(),
+            mp_ui: MpUiState::default(),
+            net_snapshot_accum: 0.0,
+            net_ping_accum: 0.0,
+            net_dc_accum: 0.0,
+            net_dc_fire_pending: (false, false),
             map,
             building_grid,
             camera,
@@ -860,7 +899,7 @@ impl App {
                     sim,
                     &self.map,
                     &self.selected_units,
-                    Some(sim.player_nation),
+                    Some(sim.local_player_id),
                     None,
                     Some(self.camera.eye_position_safe(&self.map)),
                     None,
@@ -871,9 +910,510 @@ impl App {
         self.sim_dirty = true;
     }
 
+    fn is_mp_client(&self) -> bool {
+        matches!(self.net_session, NetSession::Client { .. })
+    }
+
+    fn is_mp_host(&self) -> bool {
+        matches!(self.net_session, NetSession::Host(_))
+    }
+
+    fn is_multiplayer_sim(&self) -> bool {
+        self.sim.as_ref().is_some_and(|s| s.is_multiplayer)
+    }
+
+    fn dispatch_mp_command(&mut self, cmd: PlayerCommand) {
+        if let NetSession::Client { client, .. } = &self.net_session {
+            let _ = client.send(ClientToHost::PlayerCmd(cmd));
+        } else if let Some(sim) = self.sim.as_mut() {
+            let pid = sim.local_player_id;
+            sim.apply_player_command(&self.map, &self.building_grid, pid, &cmd);
+            self.sim_dirty = true;
+        }
+    }
+
+    fn default_preset_for(&self, nation: NationId, scale: BattleScale, mode: MissionMode) -> (TeamRoster, String) {
+        let cfg = match nation {
+            NationId::Germany => &self.deu_cfg,
+            NationId::Russia => &self.rus_cfg,
+        };
+        if let Some(p) = builtin_presets_for(cfg, scale, mode).into_iter().next() {
+            (p.roster, p.name)
+        } else {
+            (TeamRoster::empty(nation), "Ausgewogen".to_string())
+        }
+    }
+
+    fn start_mp_match(
+        &mut self,
+        rules: MatchRules,
+        slots: Vec<PlayerSlotConfig>,
+        local_slot: PlayerId,
+    ) {
+        self.selected_units.clear();
+        self.command_mode = CommandMode::None;
+        self.hq_open = false;
+        self.exit_direct_control();
+        self.sim_accum = 0.0;
+        self.sim_speed = 1.0;
+        self.prev_nonzero_speed = 1.0;
+        self.net_snapshot_accum = 0.0;
+
+        let map_cfg = MapGenConfig {
+            seed: rules.seed,
+            size_m: rules.map_size.meters(),
+            biome: rules.biome,
+            map_type: rules.map_type,
+            ..Default::default()
+        };
+        self.ui_state.map_cfg = map_cfg.clone();
+        self.map = generate_central_europe(&map_cfg);
+        self.building_grid = BuildingGrid::build(&self.map);
+        self.ui_state.preset = match rules.lighting_preset_idx % 4 {
+            0 => LightingPreset::Daylight,
+            1 => LightingPreset::GoldenHour,
+            2 => LightingPreset::Overcast,
+            _ => LightingPreset::Dawn,
+        };
+
+        let sim = SimWorld::new_multiplayer_battle(
+            &self.map,
+            local_slot,
+            self.deu_cfg.clone(),
+            self.rus_cfg.clone(),
+            rules,
+            &slots,
+        );
+        let focus = sim
+            .player_state(local_slot)
+            .map(|p| p.homebase.center)
+            .unwrap_or(self.map.town_center);
+        let to_tc_x = self.map.town_center[0] - focus[0];
+        let to_tc_z = self.map.town_center[1] - focus[1];
+        let yaw = to_tc_x.atan2(to_tc_z) + std::f32::consts::PI;
+        self.camera = RtsCamera::new([focus[0], 0.0, focus[1]], 620.0, yaw, 0.54);
+        self.camera.snap(&self.map);
+
+        self.sim = Some(sim);
+        self.last_los_origin = [-9999.0, -9999.0];
+        if let Some(gpu) = self.gpu.as_mut() {
+            gpu.renderer.upload_map(&gpu.device, &gpu.queue, &self.map);
+            Self::upload_minimap(gpu, &self.map);
+            if let Some(sim) = &self.sim {
+                gpu.renderer.sync_sim(
+                    &gpu.device,
+                    &gpu.queue,
+                    sim,
+                    &self.map,
+                    &self.selected_units,
+                    if sim.fog_of_war_enabled {
+                        Some(sim.local_player_id)
+                    } else {
+                        None
+                    },
+                    None,
+                    Some(self.camera.eye_position_safe(&self.map)),
+                    None,
+                );
+            }
+        }
+        self.mode = AppMode::InBattle;
+        self.sim_dirty = true;
+    }
+
+    fn apply_mp_action(&mut self, action: MpAction) {
+        match action {
+            MpAction::BackToMainMenu => {
+                self.net_session = NetSession::None;
+                self.lan_browser = None;
+                self.mp_ui.lobby_team_builder_open = false;
+                self.mp_ui.error_banner = None;
+                self.mode = AppMode::MainMenu;
+            }
+            MpAction::HostLobby {
+                lobby_name,
+                host_name,
+                port,
+            } => {
+                let lname = if lobby_name.is_empty() {
+                    "WarSim LAN-Gefecht".to_string()
+                } else {
+                    lobby_name
+                };
+                let hname = if host_name.is_empty() {
+                    "Host".to_string()
+                } else {
+                    host_name
+                };
+                match LanHost::start(lname, hname, port, true) {
+                    Ok(host) => {
+                        let st = host.lobby_state();
+                        let (r0, rn0) = self.default_preset_for(
+                            NationId::Germany,
+                            st.rules.scale,
+                            st.rules.mission_mode,
+                        );
+                        host.update_host_slot(NationId::Germany, 0, true, r0, rn0);
+                        let (r1, rn1) = self.default_preset_for(
+                            NationId::Russia,
+                            st.rules.scale,
+                            st.rules.mission_mode,
+                        );
+                        host.set_slot_ai(
+                            PlayerId(1),
+                            true,
+                            NationId::Russia,
+                            1,
+                            AiDifficulty::Medium,
+                            r1,
+                            rn1,
+                        );
+                        self.net_session = NetSession::Host(host);
+                        self.lan_browser = None;
+                        self.mp_ui.error_banner = None;
+                        self.mp_ui.lobby_team_builder_open = false;
+                        self.mode = AppMode::MultiplayerLobby;
+                    }
+                    Err(e) => {
+                        self.mp_ui.error_banner =
+                            Some(format!("Lobby konnte nicht erstellt werden: {e}"));
+                    }
+                }
+            }
+            MpAction::JoinLobby { addr, player_name } => {
+                let normalized = if addr.contains(':') {
+                    addr
+                } else {
+                    format!("{addr}:{DEFAULT_GAME_PORT}")
+                };
+                let parsed: Result<SocketAddr, _> = normalized.parse();
+                match parsed {
+                    Ok(sock_addr) => {
+                        let pname = if player_name.is_empty() {
+                            "Spieler".to_string()
+                        } else {
+                            player_name
+                        };
+                        match LanClient::connect(sock_addr, pname) {
+                            Ok(client) => {
+                                self.net_session = NetSession::Client {
+                                    client,
+                                    local_slot: PlayerId(1),
+                                    lobby: None,
+                                };
+                                self.lan_browser = None;
+                                self.mp_ui.error_banner = None;
+                                self.mp_ui.lobby_team_builder_open = false;
+                                self.ui_state.status_toast =
+                                    Some((format!("Verbinde mit {sock_addr}…"), 2.5));
+                            }
+                            Err(e) => {
+                                self.mp_ui.error_banner =
+                                    Some(format!("Verbindung fehlgeschlagen ({sock_addr}): {e}"));
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        self.mp_ui.error_banner =
+                            Some(format!("Ungültige Adresse: '{normalized}' (erwartet IP:Port)"));
+                    }
+                }
+            }
+            MpAction::LeaveLobby => {
+                self.net_session = NetSession::None;
+                self.mp_ui.lobby_team_builder_open = false;
+                self.lan_browser = LanBrowser::start().ok();
+                self.mode = AppMode::MultiplayerBrowser;
+            }
+            MpAction::UpdateRules(rules) => {
+                if let NetSession::Host(host) = &self.net_session {
+                    host.set_rules(rules);
+                }
+            }
+            MpAction::UpdateLocalSlot {
+                nation,
+                team,
+                ready,
+                roster,
+                roster_name,
+            } => match &self.net_session {
+                NetSession::Host(host) => {
+                    host.update_host_slot(nation, team, ready, roster, roster_name);
+                }
+                NetSession::Client { client, .. } => {
+                    let _ = client.send(ClientToHost::UpdateMySlot {
+                        nation,
+                        team,
+                        ready,
+                        roster,
+                        roster_name,
+                    });
+                }
+                NetSession::None => {}
+            },
+            MpAction::ApplyQuickSetup(kind) => {
+                let (target_count, teams): (usize, [u8; 4]) = match kind {
+                    QuickMpSetup::Vs1v1 => (2, [0, 1, 2, 3]),
+                    QuickMpSetup::Ffa3 => (3, [0, 1, 2, 3]),
+                    QuickMpSetup::Team2v1 => (3, [0, 0, 1, 3]),
+                    QuickMpSetup::Team2v2 => (4, [0, 1, 0, 1]),
+                    QuickMpSetup::Ffa4 => (4, [0, 1, 2, 3]),
+                };
+                if let NetSession::Host(host) = &self.net_session {
+                    let st = host.lobby_state();
+                    let scale = st.rules.scale;
+                    let mode = st.rules.mission_mode;
+                    let mut updates: Vec<(PlayerId, bool, bool, NationId, u8, AiDifficulty)> =
+                        Vec::new();
+                    for (i, slot) in st.slots.iter().enumerate() {
+                        if i == 0 {
+                            updates.push((slot.id, true, false, slot.nation, teams[i], slot.ai_difficulty));
+                        } else if !slot.active || slot.is_ai {
+                            if i < target_count {
+                                let nat = if i % 2 == 0 {
+                                    NationId::Germany
+                                } else {
+                                    NationId::Russia
+                                };
+                                updates.push((slot.id, true, true, nat, teams[i], slot.ai_difficulty));
+                            } else {
+                                updates.push((slot.id, false, true, slot.nation, teams[i], slot.ai_difficulty));
+                            }
+                        }
+                    }
+                    drop(st);
+                    let host_cur = host.lobby_state().slots[0].clone();
+                    host.update_host_slot(
+                        host_cur.nation,
+                        teams[0],
+                        true,
+                        host_cur.roster,
+                        host_cur.roster_name,
+                    );
+                    for (pid, active, is_ai, nat, team, diff) in updates {
+                        if pid == PlayerId(0) || !is_ai {
+                            continue;
+                        }
+                        if active {
+                            let (r, rn) = self.default_preset_for(nat, scale, mode);
+                            host.set_slot_ai(pid, true, nat, team, diff, r, rn);
+                        } else {
+                            host.set_slot_open(pid);
+                        }
+                    }
+                }
+            }
+            MpAction::SetSlotAi {
+                slot,
+                active,
+                nation,
+                team,
+                diff,
+                roster,
+                roster_name,
+            } => {
+                if let NetSession::Host(host) = &self.net_session {
+                    host.set_slot_ai(slot, active, nation, team, diff, roster, roster_name);
+                }
+            }
+            MpAction::SetSlotOpen(slot) => {
+                if let NetSession::Host(host) = &self.net_session {
+                    host.set_slot_open(slot);
+                }
+            }
+            MpAction::KickSlot(slot) => {
+                if let NetSession::Host(host) = &self.net_session {
+                    host.kick_player(slot, "Vom Host entfernt");
+                }
+            }
+            MpAction::SendChat(text) => match &self.net_session {
+                NetSession::Host(host) => host.send_chat(text),
+                NetSession::Client { client, .. } => {
+                    let _ = client.send(ClientToHost::SendChat(text));
+                }
+                NetSession::None => {}
+            },
+            MpAction::StartMatch => {
+                let res = if let NetSession::Host(host) = &self.net_session {
+                    Some(host.start_match())
+                } else {
+                    None
+                };
+                match res {
+                    Some(Ok((rules, slots))) => {
+                        self.mp_ui.error_banner = None;
+                        self.start_mp_match(rules, slots, PlayerId(0));
+                    }
+                    Some(Err(msg)) => {
+                        self.mp_ui.error_banner = Some(msg);
+                    }
+                    None => {}
+                }
+            }
+        }
+    }
+
+    fn poll_network(&mut self, dt: f32) {
+        if self.mode == AppMode::MultiplayerBrowser
+            && let Some(browser) = self.lan_browser.as_mut()
+        {
+            self.discovered_lobbies = browser.poll().to_vec();
+        }
+
+        let mut host_events: Vec<HostEvent> = Vec::new();
+        let mut client_events: Vec<ClientEvent> = Vec::new();
+        match &mut self.net_session {
+            NetSession::Host(host) => {
+                host_events = host.drain_events();
+            }
+            NetSession::Client { client, .. } => {
+                client_events = client.drain_events();
+                self.net_ping_accum += dt;
+                if self.net_ping_accum >= 2.0 {
+                    self.net_ping_accum = 0.0;
+                    client.send_ping();
+                }
+            }
+            NetSession::None => {}
+        }
+
+        for ev in host_events {
+            match ev {
+                HostEvent::ClientJoined { name, .. } => {
+                    self.ui_state.status_toast = Some((format!("{name} ist beigetreten."), 2.4));
+                }
+                HostEvent::ClientLeft { reason, .. } => {
+                    self.ui_state.status_toast = Some((format!("Spieler getrennt: {reason}"), 2.4));
+                }
+                HostEvent::PlayerCommandReceived { slot, cmd } => {
+                    if let Some(sim) = self.sim.as_mut() {
+                        sim.apply_player_command(&self.map, &self.building_grid, slot, &cmd);
+                        self.sim_dirty = true;
+                    }
+                }
+                HostEvent::LobbyChanged(_) | HostEvent::ChatReceived(_) => {}
+            }
+        }
+
+        for ev in client_events {
+            match ev {
+                ClientEvent::Connected {
+                    assigned_slot,
+                    lobby,
+                } => {
+                    if let NetSession::Client {
+                        local_slot,
+                        lobby: lslot,
+                        ..
+                    } = &mut self.net_session
+                    {
+                        *local_slot = assigned_slot;
+                        *lslot = Some(lobby);
+                    }
+                    self.mode = AppMode::MultiplayerLobby;
+                    self.mp_ui.error_banner = None;
+                }
+                ClientEvent::Rejected(reason) => {
+                    self.net_session = NetSession::None;
+                    self.lan_browser = LanBrowser::start().ok();
+                    self.mp_ui.error_banner = Some(format!("Abgelehnt: {reason}"));
+                    self.mode = AppMode::MultiplayerBrowser;
+                }
+                ClientEvent::LobbyUpdated(lobby) => {
+                    if let NetSession::Client { lobby: lslot, .. } = &mut self.net_session {
+                        *lslot = Some(lobby);
+                    }
+                }
+                ClientEvent::ChatReceived(msg) => {
+                    if let NetSession::Client {
+                        lobby: Some(l), ..
+                    } = &mut self.net_session
+                    {
+                        l.chat.push(msg);
+                        if l.chat.len() > 40 {
+                            l.chat.remove(0);
+                        }
+                    }
+                }
+                ClientEvent::MatchStarted {
+                    rules,
+                    slots,
+                    local_slot,
+                } => {
+                    if let NetSession::Client {
+                        local_slot: ls, ..
+                    } = &mut self.net_session
+                    {
+                        *ls = local_slot;
+                    }
+                    self.start_mp_match(rules, slots, local_slot);
+                }
+                ClientEvent::SnapshotReceived(snap) => {
+                    self.sim_speed = snap.sim_speed;
+                    if let Some(sim) = self.sim.as_mut() {
+                        sim.apply_net_snapshot(snap, &self.map);
+                        if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
+                            self.mode = AppMode::AfterAction;
+                        }
+                        self.selected_units
+                            .retain(|id| sim.find_unit(*id).is_some_and(|u| u.alive));
+                        self.sim_dirty = true;
+                    }
+                }
+                ClientEvent::MatchEnded(reason) => {
+                    self.sim = None;
+                    self.selected_units.clear();
+                    self.command_mode = CommandMode::None;
+                    self.hq_open = false;
+                    self.exit_direct_control();
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.renderer.clear_sim();
+                    }
+                    self.ui_state.status_toast = Some((reason, 3.0));
+                    self.mode = AppMode::MultiplayerLobby;
+                }
+                ClientEvent::Disconnected(reason) => {
+                    self.net_session = NetSession::None;
+                    self.sim = None;
+                    self.selected_units.clear();
+                    self.command_mode = CommandMode::None;
+                    self.hq_open = false;
+                    self.exit_direct_control();
+                    if let Some(gpu) = self.gpu.as_mut() {
+                        gpu.renderer.clear_sim();
+                    }
+                    self.lan_browser = LanBrowser::start().ok();
+                    self.mp_ui.error_banner = Some(reason);
+                    self.mode = AppMode::MultiplayerBrowser;
+                }
+            }
+        }
+    }
+
     fn apply_ui_action(&mut self, action: UiAction, event_loop: Option<&ActiveEventLoop>) {
         match action {
             UiAction::StartBattle(setup) => self.start_battle(setup),
+            UiAction::OpenMultiplayer => {
+                self.net_session = NetSession::None;
+                self.mp_ui.error_banner = None;
+                self.discovered_lobbies.clear();
+                self.lan_browser = LanBrowser::start().ok();
+                self.mode = AppMode::MultiplayerBrowser;
+            }
+            UiAction::ReturnToMpLobby => {
+                self.sim = None;
+                self.selected_units.clear();
+                self.command_mode = CommandMode::None;
+                self.hq_open = false;
+                self.exit_direct_control();
+                if let Some(gpu) = self.gpu.as_mut() {
+                    gpu.renderer.clear_sim();
+                }
+                if let NetSession::Host(host) = &self.net_session {
+                    host.end_match("Host kehrt in die Lobby zurück".to_string());
+                }
+                self.mode = AppMode::MultiplayerLobby;
+            }
             UiAction::OpenSandbox => {
                 self.mode = AppMode::MapSandbox;
                 self.selected_units.clear();
@@ -962,10 +1502,14 @@ impl App {
                 }
             }
             UiAction::ReturnToMainMenu => {
+                self.net_session = NetSession::None;
+                self.lan_browser = None;
                 self.mode = AppMode::MainMenu;
                 self.sim = None;
                 self.selected_units.clear();
                 self.command_mode = CommandMode::None;
+                self.hq_open = false;
+                self.exit_direct_control();
                 self.ui_state.los_enabled = false;
                 if let Some(gpu) = self.gpu.as_mut() {
                     gpu.renderer.clear_sim();
@@ -987,6 +1531,9 @@ impl App {
                 }
             }
             UiAction::SetSimSpeed(spd) => {
+                if self.is_mp_client() {
+                    return;
+                }
                 let clamped = spd.clamp(0.0, 4.0);
                 if clamped > 0.01 {
                     self.prev_nonzero_speed = clamped;
@@ -1014,17 +1561,26 @@ impl App {
                 self.command_mode = cm;
             }
             UiAction::TriggerPopSmoke => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let ids = self.selected_units.clone();
+                    self.dispatch_mp_command(PlayerCommand::PopSmoke { unit_ids: ids });
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.issue_pop_smoke(&self.selected_units);
                 }
             }
             UiAction::TriggerUnloadOrDismount => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let ids = self.selected_units.clone();
+                    self.dispatch_mp_command(PlayerCommand::UnloadOrDismount { unit_ids: ids });
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.issue_dismount_or_unload(&self.map, &self.selected_units);
                 }
             }
             UiAction::TriggerStop => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let ids = self.selected_units.clone();
+                    self.dispatch_mp_command(PlayerCommand::Stop { unit_ids: ids });
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.issue_stop(&self.selected_units);
                 }
                 self.command_mode = CommandMode::None;
@@ -1053,7 +1609,9 @@ impl App {
             UiAction::EnterDirectControl(uid) => self.enter_direct_control(uid),
             UiAction::ExitDirectControl => self.exit_direct_control(),
             UiAction::SkipPrepTime => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::SkipPrepTime);
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.skip_prep_time();
                 }
             }
@@ -1062,13 +1620,21 @@ impl App {
                 self.sim_dirty = true;
             }
             UiAction::BuyUpgrade(upg) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::BuyUpgrade(upg));
+                } else if let Some(sim) = self.sim.as_mut() {
                     let pn = sim.player_nation;
                     sim.buy_upgrade(pn, upg);
                 }
             }
             UiAction::RequisitionUnit(arch_id) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let rally = Some([self.camera.target.x, self.camera.target.z]);
+                    self.dispatch_mp_command(PlayerCommand::RequisitionUnit {
+                        archetype_id: arch_id,
+                        rally_xz: rally,
+                    });
+                } else if let Some(sim) = self.sim.as_mut() {
                     let pn = sim.player_nation;
                     let rally = Some([self.camera.target.x, self.camera.target.z]);
                     if let Some(uid) = sim.requisition_unit(&self.map, pn, &arch_id, rally) {
@@ -1091,7 +1657,10 @@ impl App {
                 self.command_mode = CommandMode::ReconDrone;
             }
             UiAction::CycleFireRule => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let ids = self.selected_units.clone();
+                    self.dispatch_mp_command(PlayerCommand::CycleFireRule { unit_ids: ids });
+                } else if let Some(sim) = self.sim.as_mut() {
                     if let Some(next) = sim.cycle_fire_rule(&self.selected_units) {
                         self.ui_state.status_toast = Some((format!("Feuerbefehl: {}", next.label_de()), 2.0));
                     }
@@ -1102,14 +1671,33 @@ impl App {
                 self.ui_state.status_toast = Some((format!("Formation: {}", f.label_de()), 1.8));
             }
             UiAction::SetJetMission(m) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let ids = self.selected_units.clone();
+                    self.dispatch_mp_command(PlayerCommand::JetMission {
+                        unit_ids: ids,
+                        mission: m,
+                        target_xz: None,
+                    });
+                    self.ui_state.status_toast = Some((format!("Jet-Auftrag: {}", m.label_de()), 2.2));
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.issue_jet_mission(&self.selected_units, m, None);
                     self.ui_state.status_toast = Some((format!("Jet-Auftrag: {}", m.label_de()), 2.2));
                     self.sim_dirty = true;
                 }
             }
             UiAction::AssignTaskforce { slot, stance } => {
-                if let Some(sim) = self.sim.as_mut()
+                if self.is_multiplayer_sim() {
+                    if !self.selected_units.is_empty() {
+                        let ids = self.selected_units.clone();
+                        let obj = [self.camera.target.x, self.camera.target.z];
+                        self.dispatch_mp_command(PlayerCommand::AssignTaskforce {
+                            slot,
+                            unit_ids: ids,
+                            stance,
+                            objective_xz: obj,
+                        });
+                    }
+                } else if let Some(sim) = self.sim.as_mut()
                     && !self.selected_units.is_empty()
                 {
                     let obj = [self.camera.target.x, self.camera.target.z];
@@ -1117,25 +1705,42 @@ impl App {
                 }
             }
             UiAction::SetTaskforceStance(tf_id, stance) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::SetTaskforceStance { tf_id, stance });
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.set_taskforce_stance(tf_id, stance);
                     self.sim_dirty = true;
                 }
             }
             UiAction::SetTaskforceZone(tf_id, zone_id) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    let obj_opt = self
+                        .sim
+                        .as_ref()
+                        .and_then(|s| s.zones.iter().find(|z| z.id == zone_id).map(|z| z.center));
+                    if let Some(objective_xz) = obj_opt {
+                        self.dispatch_mp_command(PlayerCommand::SetTaskforceObjective {
+                            tf_id,
+                            objective_xz,
+                        });
+                    }
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.set_taskforce_zone_objective(tf_id, zone_id);
                     self.sim_dirty = true;
                 }
             }
             UiAction::RemoveUnitFromTaskforce(uid) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::RemoveUnitFromTaskforce(uid));
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.remove_unit_from_taskforce(uid);
                     self.sim_dirty = true;
                 }
             }
             UiAction::AutoOrganizeTaskforces => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::AutoOrganizeTaskforces);
+                } else if let Some(sim) = self.sim.as_mut() {
                     let pn = sim.player_nation;
                     sim.auto_organize_taskforces(&self.map, pn);
                     let cnt = sim.taskforces.iter().filter(|t| t.nation == pn).count();
@@ -1147,7 +1752,9 @@ impl App {
                 }
             }
             UiAction::AssignUnassignedToTaskforces => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::AssignUnassignedToTaskforces);
+                } else if let Some(sim) = self.sim.as_mut() {
                     let pn = sim.player_nation;
                     let cnt = sim.assign_unassigned_to_taskforces(&self.map, pn);
                     if cnt > 0 {
@@ -1160,14 +1767,18 @@ impl App {
                 }
             }
             UiAction::DisbandAllTaskforces => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::DisbandAllTaskforces);
+                } else if let Some(sim) = self.sim.as_mut() {
                     let pn = sim.player_nation;
                     sim.disband_all_taskforces(pn);
                     self.sim_dirty = true;
                 }
             }
             UiAction::DisbandTaskforce(tf_id) => {
-                if let Some(sim) = self.sim.as_mut() {
+                if self.is_multiplayer_sim() {
+                    self.dispatch_mp_command(PlayerCommand::DisbandTaskforce(tf_id));
+                } else if let Some(sim) = self.sim.as_mut() {
                     sim.disband_taskforce(tf_id);
                 }
             }
@@ -1204,10 +1815,40 @@ impl App {
         let Some(hit) = self.ui_state.cursor_hit else {
             return true;
         };
+        let is_mp = self.is_multiplayer_sim();
+        if self.sim.is_none() {
+            return true;
+        }
+        let target_xz = [hit[0], hit[2]];
+        if is_mp {
+            let cmd = match mode {
+                CommandMode::AirStrike { archetype_id } => PlayerCommand::CallAirstrike {
+                    archetype_id,
+                    target_xz,
+                },
+                CommandMode::CommanderTarget(tf_id) => PlayerCommand::SetTaskforceObjective {
+                    tf_id,
+                    objective_xz: target_xz,
+                },
+                CommandMode::ReconDrone => PlayerCommand::CallReconDrone { target_xz },
+                CommandMode::LayMinefield => PlayerCommand::LayMinefield {
+                    unit_ids: self.selected_units.clone(),
+                    target_xz,
+                },
+                CommandMode::DeployBridge => PlayerCommand::DeployBridge {
+                    unit_ids: self.selected_units.clone(),
+                    target_xz,
+                },
+                _ => return true,
+            };
+            self.dispatch_mp_command(cmd);
+            self.command_mode = CommandMode::None;
+            self.sim_dirty = true;
+            return true;
+        }
         let Some(sim) = self.sim.as_mut() else {
             return true;
         };
-        let target_xz = [hit[0], hit[2]];
         let pn = sim.player_nation;
         match mode {
             CommandMode::AirStrike { archetype_id } => {
@@ -1265,10 +1906,13 @@ impl App {
 
             let mut hits = Vec::new();
             for u in &sim.units {
-                if !u.alive
-                    || (!sim.sandbox_mode && u.nation != sim.player_nation)
-                    || u.is_embarked()
-                {
+                let own_ok = sim.sandbox_mode
+                    || if sim.is_multiplayer {
+                        u.owner == sim.local_player_id
+                    } else {
+                        u.nation == sim.player_nation
+                    };
+                if !u.alive || !own_ok || u.is_embarked() {
                     continue;
                 }
                 let clip = vp * glam::Vec4::new(u.pos[0], u.pos[1] + 2.0, u.pos[2], 1.0);
@@ -1297,7 +1941,13 @@ impl App {
         let click_pos = egui::Pos2::new(px[0] / ppp, px[1] / ppp);
         let mut clicked_friendly = None;
         for b in self.last_badge_hits.iter().rev() {
-            if (sim.sandbox_mode || b.nation == sim.player_nation) && b.rect.contains(click_pos) {
+            let own_ok = sim.sandbox_mode
+                || if sim.is_multiplayer {
+                    b.owner == sim.local_player_id
+                } else {
+                    b.nation == sim.player_nation
+                };
+            if own_ok && b.rect.contains(click_pos) {
                 clicked_friendly = Some(b.unit_id);
                 break;
             }
@@ -1308,10 +1958,13 @@ impl App {
         {
             let mut best_d2 = 16.0f32 * 16.0;
             for u in &sim.units {
-                if !u.alive
-                    || (!sim.sandbox_mode && u.nation != sim.player_nation)
-                    || u.is_embarked()
-                {
+                let own_ok = sim.sandbox_mode
+                    || if sim.is_multiplayer {
+                        u.owner == sim.local_player_id
+                    } else {
+                        u.nation == sim.player_nation
+                    };
+                if !u.alive || !own_ok || u.is_embarked() {
                     continue;
                 }
                 let ux = u.pos[0] - hit[0];
@@ -1366,12 +2019,164 @@ impl App {
         let Some(hit) = self.ui_state.cursor_hit else {
             return;
         };
-        let Some(sim) = self.sim.as_mut() else {
-            return;
-        };
         let target_xz = [hit[0], hit[2]];
         let converge_on_point = self.keys_down.contains(&KeyCode::ControlLeft)
             || self.keys_down.contains(&KeyCode::ControlRight);
+        let is_mp = self.is_multiplayer_sim();
+        let active_form = self.active_formation;
+        let sel_ids = self.selected_units.clone();
+
+        if is_mp {
+            let cmd = match self.command_mode.clone() {
+                CommandMode::AttackMove => {
+                    if !queue_waypoint {
+                        self.command_mode = CommandMode::None;
+                    }
+                    Some(PlayerCommand::MoveFormation {
+                        unit_ids: sel_ids,
+                        target_xz,
+                        mode: OrderMoveMode::AttackMove,
+                        append: queue_waypoint,
+                        converge_on_point,
+                        formation: active_form,
+                    })
+                }
+                CommandMode::Reverse => {
+                    if !queue_waypoint {
+                        self.command_mode = CommandMode::None;
+                    }
+                    Some(PlayerCommand::MoveFormation {
+                        unit_ids: sel_ids,
+                        target_xz,
+                        mode: OrderMoveMode::Reverse,
+                        append: queue_waypoint,
+                        converge_on_point,
+                        formation: active_form,
+                    })
+                }
+                CommandMode::FirePosition { smoke } => {
+                    self.command_mode = CommandMode::None;
+                    Some(PlayerCommand::FirePosition {
+                        unit_ids: sel_ids,
+                        target_xz,
+                        smoke,
+                    })
+                }
+                _ => {
+                    let ppp = self
+                        .gpu
+                        .as_ref()
+                        .map_or(1.0, |g| g.egui_ctx.pixels_per_point().max(0.5));
+                    let click_pos = egui::Pos2::new(self.cursor_px[0] / ppp, self.cursor_px[1] / ppp);
+                    let sim = self.sim.as_ref().unwrap();
+                    let mut enemy_target = None;
+                    let mut friendly_transport = None;
+                    for b in self.last_badge_hits.iter().rev() {
+                        if b.rect.contains(click_pos) {
+                            if sim.are_enemies(sim.local_player_id, b.owner) {
+                                enemy_target = Some(b.unit_id);
+                                break;
+                            } else if sim.are_allies(sim.local_player_id, b.owner)
+                                && sim.find_unit(b.unit_id).is_some_and(|u| u.archetype.can_transport_squads > 0)
+                            {
+                                friendly_transport = Some(b.unit_id);
+                                break;
+                            }
+                        }
+                    }
+                    if enemy_target.is_none() && friendly_transport.is_none() {
+                        let has_inf = sel_ids.iter().any(|id| {
+                            sim.find_unit(*id).is_some_and(|u| u.alive && u.archetype.role.is_infantry())
+                        });
+                        if has_inf {
+                            let mut best_d2 = 18.0 * 18.0;
+                            for u in &sim.units {
+                                if !u.alive
+                                    || !sim.are_allies(sim.local_player_id, u.owner)
+                                    || (u.archetype.can_transport_squads as usize) <= u.passengers.len()
+                                {
+                                    continue;
+                                }
+                                let d2 = (u.pos[0] - target_xz[0]).powi(2) + (u.pos[2] - target_xz[1]).powi(2);
+                                if d2 < best_d2 {
+                                    best_d2 = d2;
+                                    friendly_transport = Some(u.id);
+                                }
+                            }
+                        }
+                    }
+                    if enemy_target.is_none() {
+                        let mut best_d2 = 16.0 * 16.0;
+                        for u in &sim.units {
+                            if !u.alive
+                                || !sim.are_enemies(sim.local_player_id, u.owner)
+                                || !sim.is_unit_visible_to(u, sim.local_player_id)
+                            {
+                                continue;
+                            }
+                            let d2 = (u.pos[0] - target_xz[0]).powi(2) + (u.pos[2] - target_xz[1]).powi(2);
+                            if d2 < best_d2 {
+                                best_d2 = d2;
+                                enemy_target = Some(u.id);
+                            }
+                        }
+                    }
+                    if let Some(eid) = enemy_target {
+                        Some(PlayerCommand::AttackTarget {
+                            unit_ids: sel_ids,
+                            target_id: eid,
+                        })
+                    } else if let Some(tid) = friendly_transport {
+                        Some(PlayerCommand::Mount {
+                            unit_ids: sel_ids,
+                            transport_id: tid,
+                        })
+                    } else {
+                        let has_infantry = sel_ids.iter().any(|id| {
+                            sim.find_unit(*id).is_some_and(|u| u.alive && u.archetype.role.is_infantry())
+                        });
+                        let b_idx = if has_infantry {
+                            self.map.buildings.iter().enumerate().find_map(|(i, b)| {
+                                let h = b.aabb_half_extents_xz();
+                                if (target_xz[0] - b.pos[0]).abs() <= h[0] + 5.0
+                                    && (target_xz[1] - b.pos[2]).abs() <= h[1] + 5.0
+                                {
+                                    Some(i)
+                                } else {
+                                    None
+                                }
+                            })
+                        } else {
+                            None
+                        };
+                        if let Some(bi) = b_idx {
+                            Some(PlayerCommand::Garrison {
+                                unit_ids: sel_ids,
+                                building_idx: bi,
+                            })
+                        } else {
+                            Some(PlayerCommand::MoveFormation {
+                                unit_ids: sel_ids,
+                                target_xz,
+                                mode: OrderMoveMode::Move,
+                                append: queue_waypoint,
+                                converge_on_point,
+                                formation: active_form,
+                            })
+                        }
+                    }
+                }
+            };
+            if let Some(c) = cmd {
+                self.dispatch_mp_command(c);
+            }
+            self.sim_dirty = true;
+            return;
+        }
+
+        let Some(sim) = self.sim.as_mut() else {
+            return;
+        };
 
         match self.command_mode.clone() {
             CommandMode::AttackMove => {
@@ -1529,6 +2334,8 @@ impl App {
         let dt = (now - self.last_frame).as_secs_f32().clamp(0.0005, 0.1);
         self.last_frame = now;
 
+        self.poll_network(dt);
+
         self.fps_accum += dt;
         self.fps_frames += 1;
         if self.fps_accum >= 0.4 {
@@ -1544,8 +2351,13 @@ impl App {
             }
         }
 
-        // Slowly orbit live background camera in MainMenu (pause when modal open to save GPU/fan).
-        if self.mode == AppMode::MainMenu && !self.team_builder_open {
+        // Slowly orbit live background camera in MainMenu / MP lobby screens (pause when modal open to save GPU/fan).
+        if matches!(
+            self.mode,
+            AppMode::MainMenu | AppMode::MultiplayerBrowser | AppMode::MultiplayerLobby
+        ) && !self.team_builder_open
+            && !self.mp_ui.lobby_team_builder_open
+        {
             self.camera.orbit(dt * 0.065, 0.0);
         }
 
@@ -1595,6 +2407,7 @@ impl App {
         }
 
         // First-Person direct control update (WASD drives unit, mouse aims turret/gun).
+        let is_client_dc = self.is_mp_client();
         if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox)
             && let Some(dc) = self.direct_control.as_ref()
             && let Some(sim) = self.sim.as_mut()
@@ -1630,7 +2443,32 @@ impl App {
             } else {
                 0.0
             });
-            sim.direct_control_move(&self.map, &self.building_grid, uid, throttle, steer, climb, aim_yaw, dt);
+            if is_client_dc {
+                let (fp, fs) = self.net_dc_fire_pending;
+                self.net_dc_accum += dt;
+                if self.net_dc_accum >= 0.05 || fp || fs {
+                    let step_dt = self.net_dc_accum.clamp(0.01, 0.1);
+                    self.net_dc_accum = 0.0;
+                    self.net_dc_fire_pending = (false, false);
+                    if let NetSession::Client { client, .. } = &self.net_session {
+                        let _ = client.send(ClientToHost::PlayerCmd(
+                            PlayerCommand::DirectControlStep {
+                                unit_id: uid,
+                                move_fwd: throttle,
+                                turn_right: steer,
+                                climb,
+                                aim_yaw,
+                                aim_pitch,
+                                fire_primary: fp,
+                                fire_secondary: fs,
+                                dt: step_dt,
+                            },
+                        ));
+                    }
+                }
+            } else {
+                sim.direct_control_move(&self.map, &self.building_grid, uid, throttle, steer, climb, aim_yaw, dt);
+            }
             self.sim_dirty = true;
             if let Some(u) = sim.find_unit(uid)
                 && u.alive
@@ -1659,29 +2497,63 @@ impl App {
 
         // Fixed-timestep tactical simulation stepping in InBattle & MapSandbox.
         let mut stepped_sim = false;
+        let is_client = self.is_mp_client();
+        let is_host = self.is_mp_host();
         if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox)
-            && self.sim_speed > 0.01
             && let Some(sim) = self.sim.as_mut()
         {
-            self.sim_accum += dt * self.sim_speed;
-            let mut substeps = 0u32;
-            while self.sim_accum >= FIXED_SIM_DT && substeps < 6 {
-                sim.step(FIXED_SIM_DT, &self.map, &self.building_grid);
-                self.sim_accum -= FIXED_SIM_DT;
-                substeps += 1;
-                stepped_sim = true;
+            if is_client {
+                sim.extrapolate_client_visuals(dt, &self.map);
+                if !sim.units.is_empty() || !sim.projectiles.is_empty() {
+                    stepped_sim = true;
+                }
+            } else if self.sim_speed > 0.01 {
+                self.sim_accum += dt * self.sim_speed;
+                let mut substeps = 0u32;
+                while self.sim_accum >= FIXED_SIM_DT && substeps < 6 {
+                    sim.step(FIXED_SIM_DT, &self.map, &self.building_grid);
+                    self.sim_accum -= FIXED_SIM_DT;
+                    substeps += 1;
+                    stepped_sim = true;
+                }
+                if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
+                    self.mode = AppMode::AfterAction;
+                    if is_host
+                        && let NetSession::Host(host) = &self.net_session
+                    {
+                        host.broadcast_snapshot(&sim.capture_net_snapshot(self.sim_speed));
+                    }
+                }
+                // Drop dead units from selection automatically.
+                self.selected_units
+                    .retain(|id| sim.find_unit(*id).map_or(false, |u| u.alive));
             }
-            if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
-                self.mode = AppMode::AfterAction;
+            if is_host && self.mode == AppMode::InBattle {
+                self.net_snapshot_accum += dt;
+                if self.net_snapshot_accum >= (1.0 / 15.0) {
+                    self.net_snapshot_accum = 0.0;
+                    if let NetSession::Host(host) = &self.net_session {
+                        host.broadcast_snapshot(&sim.capture_net_snapshot(self.sim_speed));
+                    }
+                }
             }
-            // Drop dead units from selection automatically.
-            self.selected_units
-                .retain(|id| sim.find_unit(*id).map_or(false, |u| u.alive));
         }
         if stepped_sim {
             self.sim_dirty = true;
         }
 
+        let is_mp_host_now = self.is_mp_host();
+        let mp_badge: Option<(String, egui::Color32)> = match &self.net_session {
+            NetSession::Host(_) => Some((
+                "LAN HOST".to_string(),
+                egui::Color32::from_rgb(245, 214, 122),
+            )),
+            NetSession::Client { client, .. } => Some((
+                format!("LAN {} ms", client.ping_ms()),
+                egui::Color32::from_rgb(125, 211, 252),
+            )),
+            NetSession::None => None,
+        };
         let Some(gpu) = self.gpu.as_mut() else {
             return;
         };
@@ -1770,8 +2642,8 @@ impl App {
                     _ => None,
                 }
             });
-            let viewer_nation = if sim.fog_of_war_enabled {
-                Some(sim.player_nation)
+            let viewer_player = if sim.fog_of_war_enabled {
+                Some(sim.local_player_id)
             } else {
                 None
             };
@@ -1781,7 +2653,7 @@ impl App {
                 sim,
                 &self.map,
                 &self.selected_units,
-                viewer_nation,
+                viewer_player,
                 hidden_unit,
                 Some(eye_now),
                 target_ring,
@@ -1816,6 +2688,7 @@ impl App {
         // Build egui UI based on AppMode.
         let raw_input = gpu.egui_state.take_egui_input(&gpu.window);
         let mut menu_actions: Vec<UiAction> = Vec::new();
+        let mut mp_actions: Vec<MpAction> = Vec::new();
         let mut sandbox_actions = ui::UiActions::default();
         let mut new_badge_hits: Vec<ScreenBadgeHit> = Vec::new();
 
@@ -1857,6 +2730,45 @@ impl App {
                     }
                     self.ui_state.preset = self.setup.preset;
                 }
+                AppMode::MultiplayerBrowser => {
+                    mp_actions = build_mp_browser(ctx, &mut self.mp_ui, &self.discovered_lobbies);
+                }
+                AppMode::MultiplayerLobby => match &self.net_session {
+                    NetSession::Host(host) => {
+                        let st = host.lobby_state();
+                        mp_actions = build_mp_lobby(
+                            ctx,
+                            &mut self.mp_ui,
+                            &st,
+                            PlayerId(0),
+                            true,
+                            Some(host.local_port()),
+                            None,
+                            &self.deu_cfg,
+                            &self.rus_cfg,
+                            &self.custom_presets,
+                        );
+                    }
+                    NetSession::Client {
+                        client,
+                        local_slot,
+                        lobby: Some(st),
+                    } => {
+                        mp_actions = build_mp_lobby(
+                            ctx,
+                            &mut self.mp_ui,
+                            st,
+                            *local_slot,
+                            false,
+                            None,
+                            Some(client.ping_ms()),
+                            &self.deu_cfg,
+                            &self.rus_cfg,
+                            &self.custom_presets,
+                        );
+                    }
+                    _ => {}
+                },
                 AppMode::MapSandbox => {
                     if let Some(dc) = &self.direct_control
                         && let Some(sim) = &self.sim
@@ -1950,6 +2862,9 @@ impl App {
                         );
                         menu_actions = acts;
                         new_badge_hits = hits;
+                        if let Some((lbl, col)) = &mp_badge {
+                            draw_mp_status_badge(ctx, lbl, *col);
+                        }
                     }
                 }
                 AppMode::Paused => {
@@ -1983,7 +2898,14 @@ impl App {
                     menu_actions = if self.hq_open {
                         hud_acts
                     } else {
-                        let mut p = build_pause_menu(ctx, self.fps_cap, self.shadow_quality);
+                        let is_mp = self.sim.as_ref().is_some_and(|s| s.is_multiplayer);
+                        let mut p = build_pause_menu_ex(
+                            ctx,
+                            self.fps_cap,
+                            self.shadow_quality,
+                            is_mp,
+                            is_mp_host_now,
+                        );
                         p.extend(hud_acts);
                         p
                     };
@@ -2094,6 +3016,10 @@ impl App {
         let need_screenshot = sandbox_actions.save_screenshot;
         for act in menu_actions {
             self.apply_ui_action(act, Some(event_loop));
+            self.sim_dirty = true;
+        }
+        for act in mp_actions {
+            self.apply_mp_action(act);
             self.sim_dirty = true;
         }
 
@@ -2229,7 +3155,12 @@ impl App {
         let Some(u) = sim.find_unit(uid) else {
             return;
         };
-        if !u.alive || u.nation != sim.player_nation || u.is_embarked() {
+        let own_ok = if sim.is_multiplayer {
+            u.owner == sim.local_player_id
+        } else {
+            u.nation == sim.player_nation
+        };
+        if !u.alive || !own_ok || u.is_embarked() {
             return;
         }
         self.command_mode = CommandMode::None;
@@ -2402,13 +3333,18 @@ impl ApplicationHandler for App {
                     }
                     MouseButton::Left => {
                         if self.direct_control.is_some() {
+                            let is_cli = self.is_mp_client();
                             if pressed
                                 && let Some(dc) = &self.direct_control
                                 && let Some(sim) = self.sim.as_mut()
                             {
-                                let cp = dc.aim_pitch.cos();
-                                let dir = [dc.aim_yaw.sin() * cp, dc.aim_pitch.sin(), dc.aim_yaw.cos() * cp];
-                                sim.direct_control_fire(&self.map, dc.unit_id, dir, false);
+                                if is_cli {
+                                    self.net_dc_fire_pending.0 = true;
+                                } else {
+                                    let cp = dc.aim_pitch.cos();
+                                    let dir = [dc.aim_yaw.sin() * cp, dc.aim_pitch.sin(), dc.aim_yaw.cos() * cp];
+                                    sim.direct_control_fire(&self.map, dc.unit_id, dir, false);
+                                }
                             }
                         } else if pressed {
                             if !egui_consumed {
@@ -2525,6 +3461,12 @@ impl ApplicationHandler for App {
                                     KeyCode::Escape => {
                                         if self.mode == AppMode::MainMenu && self.team_builder_open {
                                             self.team_builder_open = false;
+                                        } else if self.mode == AppMode::MultiplayerLobby && self.mp_ui.lobby_team_builder_open {
+                                            self.mp_ui.lobby_team_builder_open = false;
+                                        } else if self.mode == AppMode::MultiplayerLobby {
+                                            self.apply_mp_action(MpAction::LeaveLobby);
+                                        } else if self.mode == AppMode::MultiplayerBrowser {
+                                            self.apply_mp_action(MpAction::BackToMainMenu);
                                         } else if self.direct_control.is_some() {
                                             self.exit_direct_control();
                                         } else if self.hq_open {
@@ -2549,15 +3491,20 @@ impl ApplicationHandler for App {
                                         }
                                     }
                                     KeyCode::KeyQ if self.direct_control.is_some() => {
+                                        let is_cli = self.is_mp_client();
                                         if let Some(dc) = &self.direct_control
                                             && let Some(sim) = self.sim.as_mut()
                                         {
-                                            let cp = dc.aim_pitch.cos();
-                                            let dir = [dc.aim_yaw.sin() * cp, dc.aim_pitch.sin(), dc.aim_yaw.cos() * cp];
-                                            sim.direct_control_fire(&self.map, dc.unit_id, dir, true);
+                                            if is_cli {
+                                                self.net_dc_fire_pending.1 = true;
+                                            } else {
+                                                let cp = dc.aim_pitch.cos();
+                                                let dir = [dc.aim_yaw.sin() * cp, dc.aim_pitch.sin(), dc.aim_yaw.cos() * cp];
+                                                sim.direct_control_fire(&self.map, dc.unit_id, dir, true);
+                                            }
                                         }
                                     }
-                                    KeyCode::Space if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) => {
+                                    KeyCode::Space if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) && !self.is_mp_client() => {
                                         if self.sim_speed > 0.01 {
                                             self.prev_nonzero_speed = self.sim_speed;
                                             self.sim_speed = 0.0;
@@ -2607,10 +3554,14 @@ impl ApplicationHandler for App {
                                         self.command_mode = CommandMode::FirePosition { smoke: false };
                                     }
                                     KeyCode::KeyG if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) => {
-                                        if let Some(dc) = &self.direct_control
-                                            && let Some(sim) = self.sim.as_mut()
-                                        {
-                                            sim.issue_pop_smoke(&[dc.unit_id]);
+                                        if let Some(dc) = &self.direct_control {
+                                            if self.is_multiplayer_sim() {
+                                                self.dispatch_mp_command(PlayerCommand::PopSmoke {
+                                                    unit_ids: vec![dc.unit_id],
+                                                });
+                                            } else if let Some(sim) = self.sim.as_mut() {
+                                                sim.issue_pop_smoke(&[dc.unit_id]);
+                                            }
                                         } else {
                                             self.apply_ui_action(UiAction::TriggerPopSmoke, None);
                                         }
@@ -2696,9 +3647,24 @@ impl ApplicationHandler for App {
             event_loop.set_control_flow(ControlFlow::Wait);
             return;
         }
-        let target_ms = if !self.window_focused {
+        let target_ms = if self.window_minimized {
+            66.667
+        } else if !matches!(self.net_session, NetSession::None) && self.mode == AppMode::InBattle {
+            if !self.window_focused {
+                33.333 // Keep LAN host/client responsive at 30 FPS even when unfocused
+            } else {
+                1000.0 / (self.fps_cap.clamp(24, 60) as f64)
+            }
+        } else if !self.window_focused {
             66.667 // 15 FPS unfocused
-        } else if matches!(self.mode, AppMode::MainMenu | AppMode::Paused | AppMode::AfterAction) {
+        } else if matches!(
+            self.mode,
+            AppMode::MainMenu
+                | AppMode::MultiplayerBrowser
+                | AppMode::MultiplayerLobby
+                | AppMode::Paused
+                | AppMode::AfterAction
+        ) {
             41.667 // 24 FPS menu/paused (quieter fans)
         } else {
             1000.0 / (self.fps_cap.clamp(24, 60) as f64)

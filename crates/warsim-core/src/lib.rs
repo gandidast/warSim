@@ -1,6 +1,8 @@
+pub mod ai;
 pub mod los;
 pub mod map;
 pub mod nation;
+pub mod net_types;
 pub mod rng;
 pub mod roster;
 pub mod sim;
@@ -15,6 +17,7 @@ pub use nation::{
     ArmorProfile, CountryBadgeStyle, Era, NationConfig, NationId, UnitArchetype, UnitRole,
     load_nation_from_file, load_nation_from_str,
 };
+pub use net_types::{NetUnit, NetWorldSnapshot, PlayerCommand};
 pub use rng::SimRng;
 pub use roster::{
     CUSTOM_PRESETS_PATH, MAX_AIRSTRIKE_SORTIES, MAX_GROUND_COUNT_PER_TYPE,
@@ -25,11 +28,11 @@ pub use sim::{ArmorArc, NavGrid, NavMode, SimWorld, armor_arc, segment_hits_smok
 pub use sim_types::{
     AiDifficulty, BattleOutcome, BattleScale, BattleStats, CaptureZone, CaptureZoneId,
     CombatLogEntry, CommanderStance, CommanderTaskforce, CounterBatteryPing, ExplosionEvent,
-    ExplosionKind, FireRule, FormationKind, JetMission, MapSizePreset, Minefield, MissionMode,
-    MoraleState, OrderMoveMode,
-    Platoon, PlatoonId, Projectile, ProjectileKind, ReconDrone, SimHudView, SimUnit, SmokeCloud,
-    TaskforceId, TechTreeState, TechUpgradeId, TempBridge, UnitId, UnitOrder, WeatherKind,
-    WeatherPreference, is_on_any_bridge_deck, is_on_any_bridge_or_ramp, is_on_bridge_deck,
-    sample_walkable_normal, sample_walkable_normal_with_temp, sample_walkable_y,
-    sample_walkable_y_with_temp,
+    ExplosionKind, FireRule, FormationKind, JetMission, MAX_PLAYERS, MapSizePreset, MatchRules,
+    Minefield, MissionMode, MoraleState, OrderMoveMode, PLAYER_ACCENT_COLORS, Platoon, PlatoonId,
+    PlayerId, PlayerSlotConfig, Projectile, ProjectileKind, ReconDrone, SimHudView,
+    SimPlayerState, SimUnit, SmokeCloud, TaskforceId, TechTreeState, TechUpgradeId, TempBridge,
+    UnitId, UnitOrder, WeatherKind, WeatherPreference, is_on_any_bridge_deck,
+    is_on_any_bridge_or_ramp, is_on_bridge_deck, player_color, sample_walkable_normal,
+    sample_walkable_normal_with_temp, sample_walkable_y, sample_walkable_y_with_temp,
 };

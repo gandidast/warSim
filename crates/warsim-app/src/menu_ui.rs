@@ -6,10 +6,10 @@ use glam::{Mat4, Vec4};
 use warsim_core::{
     AiDifficulty, BattleOutcome, BattleScale, Biome, CaptureZone, CaptureZoneId, CommanderStance,
     CommanderTaskforce, Era, FireRule, FormationKind, JetMission, MapSizePreset, MapType,
-    MissionMode, MoraleState, NationConfig, NationId, SimHudView, SimUnit, TaskforceId,
+    MissionMode, MoraleState, NationConfig, NationId, PlayerId, SimHudView, SimUnit, TaskforceId,
     TeamPreset, TeamRoster, TechUpgradeId, UnitArchetype, UnitId, UnitOrder, UnitRole,
     WeatherKind, WeatherPreference,
-    budget_for_team, builtin_presets_for, max_count_for_role,
+    budget_for_team, builtin_presets_for, max_count_for_role, player_color,
 };
 use warsim_render::{LightingPreset, ShadowQuality};
 
@@ -20,6 +20,8 @@ use warsim_render::{LightingPreset, ShadowQuality};
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AppMode {
     MainMenu,
+    MultiplayerBrowser,
+    MultiplayerLobby,
     InBattle,
     MapSandbox,
     Paused,
@@ -62,11 +64,14 @@ pub struct ScreenBadgeHit {
     pub unit_id: UnitId,
     pub rect: egui::Rect,
     pub nation: NationId,
+    pub owner: PlayerId,
 }
 
 #[derive(Clone, Debug)]
 pub enum UiAction {
     StartBattle(SkirmishSetup),
+    OpenMultiplayer,
+    ReturnToMpLobby,
     OpenSandbox,
     OpenTeamBuilder,
     CloseTeamBuilder,
@@ -1363,15 +1368,16 @@ pub fn build_main_menu(
 
                         ui.add_space(12.0);
 
-                        // Balanced CTA footer bar: Sandbox | Primary Launch | Beenden.
+                        // Balanced CTA footer bar: Sandbox | LAN-MP | Primary Launch | Beenden.
                         ui.horizontal(|ui| {
-                            ui.spacing_mut().item_spacing.x = 10.0;
-                            let side_w = 188.0;
-                            let start_w = (panel_w - side_w * 2.0 - 26.0).max(220.0);
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            let side_w = 138.0;
+                            let mp_w = 154.0;
+                            let start_w = (panel_w - side_w * 2.0 - mp_w - 28.0).max(200.0);
 
                             let sb_btn = egui::Button::new(
                                 RichText::new("Sandbox / Debug")
-                                    .size(12.0)
+                                    .size(11.6)
                                     .color(TEXT_PRIMARY),
                             )
                             .min_size(vec2(side_w, 40.0))
@@ -1379,6 +1385,19 @@ pub fn build_main_menu(
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE));
                             if ui.add(sb_btn).clicked() {
                                 actions.push(UiAction::OpenSandbox);
+                            }
+
+                            let mp_btn = egui::Button::new(
+                                RichText::new("LAN-Multiplayer")
+                                    .size(11.6)
+                                    .strong()
+                                    .color(BRASS_BRIGHT),
+                            )
+                            .min_size(vec2(mp_w, 40.0))
+                            .fill(BRASS_FILL)
+                            .stroke(Stroke::new(1.1, BRASS));
+                            if ui.add(mp_btn).clicked() {
+                                actions.push(UiAction::OpenMultiplayer);
                             }
 
                             let (start_rect, start_resp) =
@@ -2247,6 +2266,91 @@ fn draw_coming_soon_pill(ui: &mut egui::Ui, label: &str) {
     p.galley(rect.min + vec2(7.0, 4.0), galley, TEXT_MUTED);
 }
 
+fn hud_local_team(sim: &SimHudView<'_>) -> u8 {
+    sim.players
+        .iter()
+        .find(|p| p.id == sim.local_player_id)
+        .map_or(0, |p| p.team)
+}
+
+fn hud_player_team(sim: &SimHudView<'_>, pid: PlayerId) -> u8 {
+    sim.players
+        .iter()
+        .find(|p| p.id == pid)
+        .map_or(pid.0, |p| p.team)
+}
+
+fn hud_is_own_unit(sim: &SimHudView<'_>, u: &SimUnit) -> bool {
+    if sim.is_multiplayer {
+        u.owner == sim.local_player_id
+    } else {
+        u.nation == sim.player_nation
+    }
+}
+
+fn hud_is_ally(sim: &SimHudView<'_>, owner: PlayerId) -> bool {
+    if sim.is_multiplayer {
+        hud_player_team(sim, owner) == hud_local_team(sim)
+    } else {
+        owner == sim.local_player_id
+    }
+}
+
+fn hud_is_unit_visible(sim: &SimHudView<'_>, u: &SimUnit) -> bool {
+    if !sim.fog_of_war_enabled {
+        return true;
+    }
+    if sim.is_multiplayer {
+        let local_team = hud_local_team(sim);
+        let owner_team = hud_player_team(sim, u.owner);
+        hud_is_ally(sim, u.owner) || u.is_spotted_for_team(local_team, owner_team)
+    } else {
+        u.nation == sim.player_nation || u.is_spotted_for(sim.player_nation, sim.player_nation)
+    }
+}
+
+fn hud_owner_accent(
+    sim: &SimHudView<'_>,
+    owner: PlayerId,
+    nation: NationId,
+    deu_cfg: &NationConfig,
+    rus_cfg: &NationConfig,
+) -> Color32 {
+    if sim.is_multiplayer {
+        let c = sim
+            .players
+            .iter()
+            .find(|p| p.id == owner)
+            .map_or_else(|| player_color(owner), |p| p.color);
+        color_from_rgb01(c)
+    } else {
+        color_from_rgb01(get_nation_cfg(nation, deu_cfg, rus_cfg).badge.accent_color)
+    }
+}
+
+fn hud_zone_accent(
+    sim: &SimHudView<'_>,
+    zone: &CaptureZone,
+    deu_cfg: &NationConfig,
+    rus_cfg: &NationConfig,
+) -> Color32 {
+    if sim.is_multiplayer {
+        if let Some(op) = zone.owner_player {
+            let c = sim
+                .players
+                .iter()
+                .find(|p| p.id == op)
+                .map_or_else(|| player_color(op), |p| p.color);
+            return color_from_rgb01(c);
+        }
+        return Color32::from_rgb(156, 170, 184);
+    }
+    match zone.owner {
+        Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
+        None => Color32::from_rgb(156, 170, 184),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 2. In-Battle Tactical HUD + World-Space Layer
 // ---------------------------------------------------------------------------
@@ -2454,7 +2558,13 @@ fn draw_world_overlay(
     }
 
     // A2) Friendly Kampfgruppen tether lines & objective diamonds.
-    for tf in sim.taskforces.iter().filter(|t| t.nation == sim.player_nation) {
+    for tf in sim.taskforces.iter().filter(|t| {
+        if sim.is_multiplayer {
+            t.owner == sim.local_player_id
+        } else {
+            t.nation == sim.player_nation
+        }
+    }) {
         let tf_col = taskforce_color(taskforce_slot_idx(tf));
         let obj_y = sim
             .zones
@@ -2500,7 +2610,7 @@ fn draw_world_overlay(
 
     // B) Capture zone floating badges.
     for zone in sim.zones {
-        draw_capture_zone_badge(&painter, zone, sim.units, deu_cfg, rus_cfg, view_proj, viewport);
+        draw_capture_zone_badge(&painter, sim, zone, sim.units, deu_cfg, rus_cfg, view_proj, viewport);
     }
 
     // B2) Deployed temporary bridge markers & HP bars (permanent bridges are indestructible).
@@ -2542,23 +2652,25 @@ fn draw_world_overlay(
 
     // C) Last-known enemy contact markers ('?').
     for unit in sim.units {
-        if !unit.alive || unit.is_embarked() || unit.nation == sim.player_nation {
+        if !unit.alive
+            || unit.is_embarked()
+            || (sim.is_multiplayer && hud_is_ally(sim, unit.owner))
+            || (!sim.is_multiplayer && unit.nation == sim.player_nation)
+        {
             continue;
         }
-        if !sim.fog_of_war_enabled
-            || unit.is_spotted_for(sim.player_nation, sim.player_nation)
-        {
+        if !sim.fog_of_war_enabled || hud_is_unit_visible(sim, unit) {
             continue;
         }
         if unit.last_known_timer > 0.0
             && let Some(lkp) = unit.last_known_pos
         {
-            let cfg = get_nation_cfg(unit.nation, deu_cfg, rus_cfg);
+            let ac = hud_owner_accent(sim, unit.owner, unit.nation, deu_cfg, rus_cfg);
             draw_last_known_marker(
                 &painter,
                 [lkp[0], lkp[1] + 4.4, lkp[2]],
                 unit.last_known_timer,
-                color_from_rgb01(cfg.badge.accent_color),
+                ac,
                 view_proj,
                 viewport,
             );
@@ -2567,7 +2679,12 @@ fn draw_world_overlay(
 
     // C2) COBRA Counter-Battery Radar pings (enemy artillery muzzle positions).
     for ping in sim.counter_battery_pings {
-        if ping.nation == sim.player_nation {
+        let is_friendly = if sim.is_multiplayer {
+            hud_is_ally(sim, ping.owner)
+        } else {
+            ping.nation == sim.player_nation
+        };
+        if is_friendly {
             continue;
         }
         if let Some(sp) = project_world([ping.pos[0], ping.pos[1] + 8.0, ping.pos[2]], view_proj, viewport) {
@@ -2592,22 +2709,33 @@ fn draw_world_overlay(
         if !unit.alive || unit.is_embarked() {
             continue;
         }
-        if sim.fog_of_war_enabled
-            && unit.nation != sim.player_nation
-            && !unit.is_spotted_for(sim.player_nation, sim.player_nation)
-        {
+        if !hud_is_unit_visible(sim, unit) {
             continue;
         }
         let cfg = get_nation_cfg(unit.nation, deu_cfg, rus_cfg);
+        let accent_override = if sim.is_multiplayer {
+            Some(hud_owner_accent(sim, unit.owner, unit.nation, deu_cfg, rus_cfg))
+        } else {
+            None
+        };
         let is_selected = selected.contains(&unit.id);
         let anchor_world = [unit.pos[0], unit.pos[1] + 5.2, unit.pos[2]];
         if let Some(screen_pos) = project_world(anchor_world, view_proj, viewport) {
-            let rect = draw_unit_world_badge(&painter, screen_pos, unit, cfg, is_selected, sim.player_nation);
+            let rect = draw_unit_world_badge(
+                &painter,
+                screen_pos,
+                unit,
+                cfg,
+                is_selected,
+                sim,
+                accent_override,
+            );
             if rect.intersects(viewport) {
                 badge_hits.push(ScreenBadgeHit {
                     unit_id: unit.id,
                     rect,
                     nation: unit.nation,
+                    owner: unit.owner,
                 });
             }
         }
@@ -2812,6 +2940,7 @@ fn draw_unit_order_lines(
 
 fn draw_capture_zone_badge(
     painter: &Painter,
+    sim: &SimHudView<'_>,
     zone: &CaptureZone,
     units: &[SimUnit],
     deu_cfg: &NationConfig,
@@ -2828,10 +2957,7 @@ fn draw_capture_zone_badge(
         return;
     };
 
-    let owner_col = match zone.owner {
-        Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
-        None => Color32::from_rgb(156, 170, 184),
-    };
+    let owner_col = hud_zone_accent(sim, zone, deu_cfg, rus_cfg);
     let border_col = if zone.contested {
         ORDER_ATTACK_MOVE
     } else {
@@ -2945,9 +3071,10 @@ fn draw_unit_world_badge(
     unit: &SimUnit,
     cfg: &NationConfig,
     selected: bool,
-    player_nation: NationId,
+    sim: &SimHudView<'_>,
+    accent_override: Option<Color32>,
 ) -> Rect {
-    let accent = color_from_rgb01(cfg.badge.accent_color);
+    let accent = accent_override.unwrap_or_else(|| color_from_rgb01(cfg.badge.accent_color));
     let role_tag = unit.archetype.role.short_tag_de();
     let rc = role_color(unit.archetype.role);
 
@@ -3037,7 +3164,14 @@ fn draw_unit_world_badge(
 
     // Tiny status chips below card.
     let mut chips: Vec<(&str, Color32)> = Vec::new();
-    if unit.nation == player_nation {
+    let own_flag_ok = if sim.is_multiplayer {
+        true
+    } else {
+        true
+    };
+    let _ = own_flag_ok;
+    let is_owner = hud_is_own_unit(sim, unit);
+    if is_owner {
         if let Some(tf_id) = unit.taskforce_id {
             let tf_col = taskforce_color((tf_id.0.saturating_sub(1) as usize) % 4);
             chips.push((taskforce_short_letter(tf_id), tf_col));
@@ -3744,8 +3878,12 @@ fn find_taskforce_for_slot<'a>(
     });
     let named_mask: [bool; 4] = [0, 1, 2, 3].map(|i| {
         sim.taskforces.iter().any(|tf| {
-            tf.nation == sim.player_nation
-                && tf.name.to_ascii_lowercase().contains(slot_keys[i])
+            let own = if sim.is_multiplayer {
+                tf.owner == sim.local_player_id
+            } else {
+                tf.nation == sim.player_nation
+            };
+            own && tf.name.to_ascii_lowercase().contains(slot_keys[i])
         })
     });
     for i in 0..=slot {
@@ -3885,7 +4023,13 @@ fn draw_platoon_roster_tab(
 ) {
     let shift = ctx.input(|i| i.modifiers.shift);
     let row_w = panel_w - 6.0;
-    for platoon in sim.platoons.iter().filter(|p| p.nation == sim.player_nation) {
+    for platoon in sim.platoons.iter().filter(|p| {
+        if sim.is_multiplayer {
+            p.owner == sim.local_player_id
+        } else {
+            p.nation == sim.player_nation
+        }
+    }) {
         let alive_ids: Vec<UnitId> = platoon
             .unit_ids
             .iter()
@@ -4079,7 +4223,13 @@ fn draw_commander_tab(
                 && u.taskforce_id.is_none()
         })
         .count();
-    let any_player_tf = sim.taskforces.iter().any(|t| t.nation == sim.player_nation);
+    let any_player_tf = sim.taskforces.iter().any(|t| {
+        if sim.is_multiplayer {
+            t.owner == sim.local_player_id
+        } else {
+            t.nation == sim.player_nation
+        }
+    });
 
     ui.label(
         RichText::new("KAMPFGRUPPEN-KOMMANDEUR")
@@ -5624,6 +5774,77 @@ fn draw_conquest_ticket_bar(
     deu_cfg: &NationConfig,
     rus_cfg: &NationConfig,
 ) {
+    if sim.is_multiplayer && !sim.players.is_empty() {
+        let vp_limit = sim.vp_limit.max(1.0);
+        let mut teams: std::collections::BTreeMap<u8, (Vec<String>, Color32, usize, f32)> =
+            std::collections::BTreeMap::new();
+        for p in sim.players {
+            let entry = teams.entry(p.team).or_insert_with(|| {
+                (
+                    Vec::new(),
+                    color_from_rgb01(p.color),
+                    0,
+                    sim.team_vp.get(p.team as usize).copied().unwrap_or(0.0),
+                )
+            });
+            entry.0.push(p.name.clone());
+        }
+        for z in sim.zones {
+            if let Some(t) = z.owner_team
+                && let Some(e) = teams.get_mut(&t)
+            {
+                e.2 += 1;
+            }
+        }
+        egui::Area::new(Id::unique("warsim_conquest_ticket_bar"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_TOP, [0.0, 56.0])
+            .constrain(true)
+            .interactable(false)
+            .show(ctx, |ui| {
+                glass_frame(
+                    Color32::from_rgba_unmultiplied(10, 14, 20, 224),
+                    Stroke::new(1.0, BORDER_STRONG),
+                    5,
+                    Margin::symmetric(10, 5),
+                )
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 12.0;
+                        for (team_id, (names, col, zcnt, vp)) in &teams {
+                            let frac = (*vp / vp_limit).clamp(0.0, 1.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new(format!("T{}: {}", team_id + 1, names.join("+")))
+                                            .font(FontId::proportional(9.4))
+                                            .strong()
+                                            .color(*col),
+                                    );
+                                    ui.label(
+                                        RichText::new(format!("{vp:.0}/{vp_limit:.0} ({zcnt}Z)"))
+                                            .font(FontId::monospace(8.6))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                                let (br, _) = ui.allocate_exact_size(vec2(124.0, 5.0), Sense::hover());
+                                draw_bar(
+                                    ui.painter(),
+                                    br,
+                                    frac,
+                                    *col,
+                                    Color32::from_rgba_unmultiplied(32, 40, 48, 225),
+                                );
+                            });
+                        }
+                    });
+                });
+            });
+        return;
+    }
+
     let vp_limit = sim.vp_limit.max(1.0);
     let deu_frac = (sim.vp_deu / vp_limit).clamp(0.0, 1.0);
     let rus_frac = (sim.vp_rus / vp_limit).clamp(0.0, 1.0);
@@ -6740,7 +6961,13 @@ fn draw_minimap(
                     }
 
                     // Subtle player taskforce objective markers.
-                    for tf in sim.taskforces.iter().filter(|t| t.nation == sim.player_nation) {
+                    for tf in sim.taskforces.iter().filter(|t| {
+                        if sim.is_multiplayer {
+                            t.owner == sim.local_player_id
+                        } else {
+                            t.nation == sim.player_nation
+                        }
+                    }) {
                         let tf_col = taskforce_color(taskforce_slot_idx(tf));
                         let oc = to_mini(tf.objective_xz);
                         if let Some(cent) = taskforce_centroid(tf, sim.units) {
@@ -6778,11 +7005,22 @@ fn draw_minimap(
 
                     // Active Minefields (visible own or spotted enemy).
                     for mf in sim.minefields {
-                        if mf.nation != sim.player_nation && !mf.spotted_by_enemy {
+                        let is_enemy = if sim.is_multiplayer {
+                            !hud_is_ally(sim, mf.owner)
+                        } else {
+                            mf.nation != sim.player_nation
+                        };
+                        let spotted = if sim.is_multiplayer {
+                            let bit = 1u8 << (hud_local_team(sim) & 7);
+                            (mf.spotted_mask & bit) != 0
+                        } else {
+                            mf.spotted_by_enemy
+                        };
+                        if is_enemy && !spotted {
                             continue;
                         }
                         let mc = to_mini(mf.center);
-                        let mcol = if mf.nation == sim.player_nation {
+                        let mcol = if !is_enemy {
                             ORDER_ATTACK_MOVE
                         } else {
                             BADGE_BAD
@@ -6800,7 +7038,12 @@ fn draw_minimap(
 
                     // COBRA Counter-Battery Radar pings.
                     for ping in sim.counter_battery_pings {
-                        if ping.nation == sim.player_nation {
+                        let friendly = if sim.is_multiplayer {
+                            hud_is_ally(sim, ping.owner)
+                        } else {
+                            ping.nation == sim.player_nation
+                        };
+                        if friendly {
                             continue;
                         }
                         let pc = to_mini([ping.pos[0], ping.pos[2]]);
@@ -6811,10 +7054,7 @@ fn draw_minimap(
                     for zone in sim.zones {
                         let c = to_mini(zone.center);
                         let r = ((zone.radius_m / map_span) * size).max(6.0);
-                        let zcol = match zone.owner {
-                            Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
-                            None => Color32::from_rgb(176, 190, 204),
-                        };
+                        let zcol = hud_zone_accent(sim, zone, deu_cfg, rus_cfg);
                         p.circle_filled(c, r, with_alpha(zcol, 48));
                         p.circle_stroke(
                             c,
@@ -6828,18 +7068,20 @@ fn draw_minimap(
 
                     // Last-known enemy blips.
                     for u in sim.units {
-                        if !u.alive || u.is_embarked() || u.nation == sim.player_nation {
+                        if !u.alive
+                            || u.is_embarked()
+                            || (sim.is_multiplayer && hud_is_ally(sim, u.owner))
+                            || (!sim.is_multiplayer && u.nation == sim.player_nation)
+                        {
                             continue;
                         }
-                        if !sim.fog_of_war_enabled
-                            || u.is_spotted_for(sim.player_nation, sim.player_nation)
-                        {
+                        if !sim.fog_of_war_enabled || hud_is_unit_visible(sim, u) {
                             continue;
                         }
                         if u.last_known_timer > 0.0
                             && let Some(lkp) = u.last_known_pos
                         {
-                            let ec = color_from_rgb01(get_nation_cfg(u.nation, deu_cfg, rus_cfg).badge.accent_color);
+                            let ec = hud_owner_accent(sim, u.owner, u.nation, deu_cfg, rus_cfg);
                             p.circle_filled(to_mini([lkp[0], lkp[2]]), 2.2, with_alpha(ec, 125));
                         }
                     }
@@ -6849,14 +7091,11 @@ fn draw_minimap(
                         if !u.alive || u.is_embarked() {
                             continue;
                         }
-                        if sim.fog_of_war_enabled
-                            && u.nation != sim.player_nation
-                            && !u.is_spotted_for(sim.player_nation, sim.player_nation)
-                        {
+                        if !hud_is_unit_visible(sim, u) {
                             continue;
                         }
                         let pt = to_mini([u.pos[0], u.pos[2]]);
-                        let col = color_from_rgb01(get_nation_cfg(u.nation, deu_cfg, rus_cfg).badge.accent_color);
+                        let col = hud_owner_accent(sim, u.owner, u.nation, deu_cfg, rus_cfg);
                         let is_sel = selected.contains(&u.id);
                         match u.archetype.role {
                             UnitRole::AttackHelicopter => {
@@ -6924,6 +7163,117 @@ fn draw_minimap(
 // ---------------------------------------------------------------------------
 // 3. Pause Menu Overlay
 // ---------------------------------------------------------------------------
+
+pub fn draw_mp_status_badge(ctx: &Context, label: &str, color: Color32) {
+    egui::Area::new(Id::unique("warsim_mp_status_badge"))
+        .order(Order::Foreground)
+        .anchor(Align2::LEFT_BOTTOM, [10.0, -10.0])
+        .interactable(false)
+        .show(ctx, |ui| {
+            glass_frame(
+                GLASS_BG_DEEP,
+                Stroke::new(1.0, with_alpha(color, 180)),
+                4,
+                Margin::symmetric(8, 4),
+            )
+            .show(ui, |ui| {
+                ui.label(
+                    RichText::new(label)
+                        .font(FontId::monospace(9.8))
+                        .strong()
+                        .color(color),
+                );
+            });
+        });
+}
+
+pub fn build_pause_menu_ex(
+    ctx: &Context,
+    fps_cap: u32,
+    shadow_quality: ShadowQuality,
+    is_mp: bool,
+    is_mp_host: bool,
+) -> Vec<UiAction> {
+    if !is_mp {
+        return build_pause_menu(ctx, fps_cap, shadow_quality);
+    }
+    let mut actions = Vec::new();
+    draw_scrim(ctx, "warsim_pause_scrim");
+    egui::Area::new(Id::unique("warsim_pause_modal"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ctx, |ui| {
+            glass_frame(
+                GLASS_BG_DEEP,
+                Stroke::new(1.2, BORDER_STRONG),
+                8,
+                Margin::symmetric(24, 20),
+            )
+            .show(ui, |ui| {
+                let w = 290.0;
+                ui.set_width(w);
+                ui.vertical_centered(|ui| {
+                    ui.label(
+                        RichText::new("MENÜ")
+                            .font(FontId::proportional(24.0))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new("LAN-Gefecht läuft live weiter")
+                            .font(FontId::proportional(11.0))
+                            .color(BRASS_BRIGHT),
+                    );
+                });
+                ui.add_space(12.0);
+                let resume_btn = egui::Button::new(
+                    RichText::new("Weiter [Esc]")
+                        .size(13.5)
+                        .strong()
+                        .color(Color32::from_rgb(16, 18, 22)),
+                )
+                .min_size(vec2(w, 34.0))
+                .fill(Color32::from_rgb(206, 162, 54))
+                .stroke(Stroke::new(1.2, BRASS_BRIGHT));
+                if ui.add(resume_btn).clicked() {
+                    actions.push(UiAction::ResumeBattle);
+                }
+                ui.add_space(6.0);
+                if is_mp_host {
+                    let b = egui::Button::new(
+                        RichText::new("Zurück zur Lobby").size(12.5).color(TEXT_PRIMARY),
+                    )
+                    .min_size(vec2(w, 30.0))
+                    .fill(CARD_BG)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+                    if ui.add(b).clicked() {
+                        actions.push(UiAction::ReturnToMpLobby);
+                    }
+                    ui.add_space(4.0);
+                }
+                let leave = egui::Button::new(
+                    RichText::new("Gefecht verlassen (Hauptmenü)")
+                        .size(12.5)
+                        .color(TEXT_PRIMARY),
+                )
+                .min_size(vec2(w, 30.0))
+                .fill(CARD_BG)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+                if ui.add(leave).clicked() {
+                    actions.push(UiAction::ReturnToMainMenu);
+                }
+                ui.add_space(4.0);
+                let q = egui::Button::new(RichText::new("Beenden").size(12.5).color(TEXT_SECONDARY))
+                    .min_size(vec2(w, 30.0))
+                    .fill(CARD_BG_MUTED)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+                if ui.add(q).clicked() {
+                    actions.push(UiAction::QuitApp);
+                }
+            });
+        });
+    actions
+}
 
 pub fn build_pause_menu(
     ctx: &Context,
@@ -7074,12 +7424,128 @@ pub fn build_after_action(
     let mut actions = Vec::new();
     draw_scrim(ctx, "warsim_aar_scrim");
 
-    let (headline, accent, win_nation) = match sim.outcome {
-        BattleOutcome::Victory(n) if n == sim.player_nation => ("SIEG", BADGE_GOOD, Some(n)),
-        BattleOutcome::Victory(n) => ("NIEDERLAGE", BADGE_BAD, Some(n)),
+    let (headline, accent, win_nation) = match &sim.outcome {
+        BattleOutcome::Victory(n) if *n == sim.player_nation => ("SIEG", BADGE_GOOD, Some(*n)),
+        BattleOutcome::Victory(n) => ("NIEDERLAGE", BADGE_BAD, Some(*n)),
+        BattleOutcome::TeamVictory { team, label } => {
+            let local_team = sim
+                .players
+                .iter()
+                .find(|p| p.id == sim.local_player_id)
+                .map_or(0, |p| p.team);
+            if *team == local_team {
+                ("SIEG", BADGE_GOOD, Some(sim.player_nation))
+            } else {
+                let _ = label;
+                ("NIEDERLAGE", BADGE_BAD, None)
+            }
+        }
         BattleOutcome::Draw => ("UNENTSCHIEDEN", BRASS_BRIGHT, None),
         BattleOutcome::Ongoing => ("GEFECHTSBERICHT", BRASS_BRIGHT, None),
     };
+
+    if sim.is_multiplayer && !sim.players.is_empty() {
+        let win_sub = match &sim.outcome {
+            BattleOutcome::TeamVictory { label, .. } => format!("Sieger: {label}"),
+            BattleOutcome::Draw => "Unentschieden".to_string(),
+            _ => format!("Gefechtsdauer: {}", format_clock(sim.sim_time_sec)),
+        };
+        egui::Area::new(Id::unique("warsim_after_action"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+            .show(ctx, |ui| {
+                glass_frame(
+                    GLASS_BG_DEEP,
+                    Stroke::new(1.5, with_alpha(accent, 195)),
+                    8,
+                    Margin::symmetric(24, 20),
+                )
+                .show(ui, |ui| {
+                    let w = 620.0;
+                    ui.set_width(w);
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new(headline)
+                                .font(FontId::proportional(28.0))
+                                .strong()
+                                .color(accent),
+                        );
+                        ui.label(
+                            RichText::new(win_sub)
+                                .font(FontId::proportional(12.0))
+                                .color(TEXT_SECONDARY),
+                        );
+                    });
+                    ui.add_space(12.0);
+                    Frame::new()
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(5))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_sized(vec2(170.0, 18.0), egui::Label::new(RichText::new("SPIELER").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(52.0, 18.0), egui::Label::new(RichText::new("TEAM").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(64.0, 18.0), egui::Label::new(RichText::new("KILLS").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(72.0, 18.0), egui::Label::new(RichText::new("VERLUSTE").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(64.0, 18.0), egui::Label::new(RichText::new("ÜBERL.").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(78.0, 18.0), egui::Label::new(RichText::new("STÄRKE").size(10.0).strong().color(TEXT_SECONDARY)));
+                                ui.add_sized(vec2(70.0, 18.0), egui::Label::new(RichText::new("SP").size(10.0).strong().color(TEXT_SECONDARY)));
+                            });
+                            ui.separator();
+                            for p in sim.players {
+                                let pcol = color_from_rgb01(p.color);
+                                let surv = sim.units.iter().filter(|u| u.alive && u.owner == p.id).count();
+                                let tvp = sim.team_vp.get(p.team as usize).copied().unwrap_or(0.0);
+                                let cfg = get_nation_cfg(p.nation, deu_cfg, rus_cfg);
+                                ui.horizontal(|ui| {
+                                    ui.horizontal(|ui| {
+                                        ui.set_width(170.0);
+                                        let (sw, _) = ui.allocate_exact_size(vec2(4.0, 14.0), Sense::hover());
+                                        ui.painter().rect_filled(sw, CornerRadius::same(1), pcol);
+                                        let (fr, _) = ui.allocate_exact_size(vec2(16.0, 10.0), Sense::hover());
+                                        draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                                        ui.label(RichText::new(&p.name).size(11.2).strong().color(if p.id == sim.local_player_id { BRASS_BRIGHT } else { TEXT_PRIMARY }));
+                                    });
+                                    ui.add_sized(vec2(52.0, 18.0), egui::Label::new(RichText::new(format!("T{}", p.team + 1)).font(FontId::monospace(10.5)).color(pcol)));
+                                    ui.add_sized(vec2(64.0, 18.0), egui::Label::new(RichText::new(p.kills.to_string()).font(FontId::monospace(10.5)).color(TEXT_PRIMARY)));
+                                    ui.add_sized(vec2(72.0, 18.0), egui::Label::new(RichText::new(p.losses.to_string()).font(FontId::monospace(10.5)).color(TEXT_PRIMARY)));
+                                    ui.add_sized(vec2(64.0, 18.0), egui::Label::new(RichText::new(surv.to_string()).font(FontId::monospace(10.5)).color(TEXT_PRIMARY)));
+                                    ui.add_sized(vec2(78.0, 18.0), egui::Label::new(RichText::new(format!("{:.0}%", p.strength_pct)).font(FontId::monospace(10.5)).color(TEXT_PRIMARY)));
+                                    ui.add_sized(vec2(70.0, 18.0), egui::Label::new(RichText::new(format!("{tvp:.0}")).font(FontId::monospace(10.5)).color(BRASS_BRIGHT)));
+                                });
+                            }
+                        });
+                    ui.add_space(14.0);
+                    let bw = (w - 10.0) * 0.5;
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        let lobby_btn = egui::Button::new(
+                            RichText::new("Zurück zur Lobby")
+                                .size(13.0)
+                                .strong()
+                                .color(Color32::from_rgb(16, 18, 22)),
+                        )
+                        .min_size(vec2(bw, 36.0))
+                        .fill(Color32::from_rgb(206, 162, 54))
+                        .stroke(Stroke::new(1.2, BRASS_BRIGHT));
+                        if ui.add(lobby_btn).clicked() {
+                            actions.push(UiAction::ReturnToMpLobby);
+                        }
+                        let menu_btn = egui::Button::new(
+                            RichText::new("Hauptmenü").size(13.0).color(TEXT_PRIMARY),
+                        )
+                        .min_size(vec2(bw, 36.0))
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+                        if ui.add(menu_btn).clicked() {
+                            actions.push(UiAction::ReturnToMainMenu);
+                        }
+                    });
+                });
+            });
+        return actions;
+    }
 
     let surviving_deu = sim
         .units

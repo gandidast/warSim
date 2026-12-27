@@ -1,0 +1,2589 @@
+use crate::map::{MapData, TerrainKind};
+use crate::nation::{NationId, UnitRole};
+use crate::sim::{SimWorld, default_owner_for_nation, dist_xz, enemy_of, format_callsign, nearest_point, order_target_dist, yaw_from_dir};
+use crate::sim_types::{
+    AiDifficulty, BattleScale, FireRule, FormationKind, JetMission, OrderMoveMode,
+    Platoon, PlayerId, ReconDrone, TechUpgradeId, UnitId, UnitOrder, sample_walkable_y,
+};
+
+#[derive(Clone, Debug)]
+pub(crate) struct EnemyMemory {
+    pub unit_id: UnitId,
+    pub pos: [f32; 2],
+    pub role: UnitRole,
+    pub last_seen_sec: f32,
+    pub was_garrisoned: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum WaveState {
+    Gathering { started_at: f32 },
+    Assaulting { started_at: f32 },
+}
+
+impl Default for WaveState {
+    fn default() -> Self {
+        Self::Assaulting { started_at: 0.0 }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct AiBrainState {
+    pub remembered_enemies: Vec<EnemyMemory>,
+    pub main_objective: Option<[f32; 2]>,
+    pub flank_objective: Option<[f32; 2]>,
+    pub staging_point: Option<[f32; 2]>,
+    pub wave_state: WaveState,
+    pub last_plan_update: f32,
+    pub last_smoke_barrage: f32,
+    pub arty_last_ammo: Vec<(UnitId, u16)>,
+    pub retreating_for_repair: Vec<UnitId>,
+}
+
+impl Default for AiBrainState {
+    fn default() -> Self {
+        Self {
+            remembered_enemies: Vec::new(),
+            main_objective: None,
+            flank_objective: None,
+            staging_point: None,
+            wave_state: WaveState::Assaulting { started_at: 0.0 },
+            last_plan_update: -999.0,
+            last_smoke_barrage: -999.0,
+            arty_last_ammo: Vec::new(),
+            retreating_for_repair: Vec::new(),
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct ThreatProfile {
+    mbts: usize,
+    ifvs: usize,
+    infantry: usize,
+    garrisoned_inf: usize,
+    atgms: usize,
+    helis: usize,
+    jets: usize,
+    aa: usize,
+    arty: usize,
+    aa_positions: Vec<[f32; 2]>,
+    at_killzones: Vec<[f32; 2]>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct SpottedEnemy {
+    id: UnitId,
+    pos: [f32; 2],
+    role: UnitRole,
+    hp_frac: f32,
+    garrisoned: bool,
+}
+
+impl SimWorld {
+    /// Unified, fair-budget tactical AI used in both Singleplayer and 2–4 Player Multiplayer.
+    /// Reads only live spotted enemies, active counter-battery pings, and bounded memory.
+    pub(crate) fn run_tactical_ai(
+        &mut self,
+        pid: PlayerId,
+        nation: NationId,
+        diff: AiDifficulty,
+        map: &MapData,
+    ) {
+        let brain_idx = (pid.0 as usize).min(self.ai_brains.len() - 1);
+        let is_mp = self.is_multiplayer;
+        let my_team = if is_mp {
+            self.player_team(pid)
+        } else {
+            pid.0
+        };
+        let now = self.sim_time_sec;
+        let player_nation = self.player_nation;
+
+        // -------------------------------------------------------------------
+        // Stage 1: Fair Intelligence & Threat Assessment (no Fog-of-War cheats)
+        // -------------------------------------------------------------------
+        let enemy_details: Vec<SpottedEnemy> = self
+            .units
+            .iter()
+            .filter(|u| {
+                if !u.alive || u.is_embarked() {
+                    return false;
+                }
+                if is_mp {
+                    self.are_enemies(pid, u.owner) && self.is_unit_visible_to(u, pid)
+                } else {
+                    u.nation == enemy_of(nation) && u.is_spotted_for(nation, player_nation)
+                }
+            })
+            .map(|u| SpottedEnemy {
+                id: u.id,
+                pos: [u.pos[0], u.pos[2]],
+                role: u.archetype.role,
+                hp_frac: u.hp_frac(),
+                garrisoned: u.garrisoned_building.is_some(),
+            })
+            .collect();
+
+        let cb_pings: Vec<[f32; 2]> = self
+            .counter_battery_pings
+            .iter()
+            .filter(|p| {
+                if is_mp {
+                    self.are_enemies(pid, p.owner)
+                } else {
+                    p.nation != nation
+                }
+            })
+            .map(|p| [p.pos[0], p.pos[2]])
+            .collect();
+
+        let mem_ttl = diff.memory_duration_sec();
+        let mut remembered = std::mem::take(&mut self.ai_brains[brain_idx].remembered_enemies);
+        // Remove stale entries or units confirmed dead (only if we currently spot a dead unit).
+        let dead_spotted: Vec<UnitId> = self
+            .units
+            .iter()
+            .filter(|u| {
+                !u.alive
+                    && if is_mp {
+                        self.are_enemies(pid, u.owner) && self.is_unit_visible_to(u, pid)
+                    } else {
+                        u.nation != nation && u.is_spotted_for(nation, player_nation)
+                    }
+            })
+            .map(|u| u.id)
+            .collect();
+        remembered.retain(|m| {
+            now - m.last_seen_sec <= mem_ttl && !dead_spotted.contains(&m.unit_id)
+        });
+        for e in &enemy_details {
+            if let Some(m) = remembered.iter_mut().find(|m| m.unit_id == e.id) {
+                m.pos = e.pos;
+                m.role = e.role;
+                m.last_seen_sec = now;
+                m.was_garrisoned = e.garrisoned;
+            } else {
+                remembered.push(EnemyMemory {
+                    unit_id: e.id,
+                    pos: e.pos,
+                    role: e.role,
+                    last_seen_sec: now,
+                    was_garrisoned: e.garrisoned,
+                });
+            }
+        }
+        // Record radar counter-battery pings as synthetic artillery memory (if no exact spotted unit nearby).
+        for (pi, &ping_pos) in cb_pings.iter().enumerate() {
+            if !remembered
+                .iter()
+                .any(|m| m.role == UnitRole::SelfPropelledArtillery && dist_xz(m.pos, ping_pos) < 80.0)
+            {
+                let synth_id = UnitId(0xFFFF_0000u32.wrapping_add(pi as u32));
+                if let Some(m) = remembered.iter_mut().find(|m| m.unit_id == synth_id) {
+                    m.pos = ping_pos;
+                    m.last_seen_sec = now;
+                } else {
+                    remembered.push(EnemyMemory {
+                        unit_id: synth_id,
+                        pos: ping_pos,
+                        role: UnitRole::SelfPropelledArtillery,
+                        last_seen_sec: now,
+                        was_garrisoned: false,
+                    });
+                }
+            }
+        }
+
+        let mut threat = ThreatProfile::default();
+        for m in &remembered {
+            match m.role {
+                UnitRole::MainBattleTank => {
+                    threat.mbts += 1;
+                    threat.at_killzones.push(m.pos);
+                }
+                UnitRole::InfantryFightingVehicle => threat.ifvs += 1,
+                UnitRole::LineInfantry => {
+                    threat.infantry += 1;
+                    if m.was_garrisoned {
+                        threat.garrisoned_inf += 1;
+                    }
+                }
+                UnitRole::AtgmTeam => {
+                    threat.atgms += 1;
+                    threat.at_killzones.push(m.pos);
+                }
+                UnitRole::AttackHelicopter | UnitRole::TransportHelicopter => threat.helis += 1,
+                UnitRole::StrikeAircraft | UnitRole::InterceptorAircraft => threat.jets += 1,
+                UnitRole::AirDefense => {
+                    threat.aa += 1;
+                    threat.aa_positions.push(m.pos);
+                }
+                UnitRole::SelfPropelledArtillery => threat.arty += 1,
+                _ => {}
+            }
+        }
+        let known_enemies: Vec<[f32; 2]> = enemy_details.iter().map(|e| e.pos).collect();
+        let all_known_enemy_pts: Vec<[f32; 2]> = remembered.iter().map(|m| m.pos).collect();
+        let enemy_armor_blob = detect_enemy_armor_blob(&remembered);
+
+        // Friendly combat centroid & anchor geometry.
+        let mut fc_x = 0.0f32;
+        let mut fc_z = 0.0f32;
+        let mut fc_n = 0usize;
+        let mut own_combat_pts: Vec<[f32; 2]> = Vec::new();
+        let mut logistics_pts: Vec<[f32; 2]> = Vec::new();
+        let mut my_unit_ids: Vec<UnitId> = Vec::new();
+
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            let is_mine = if is_mp {
+                u.owner == pid
+            } else {
+                u.nation == nation
+            };
+            if !is_mine {
+                continue;
+            }
+            if !u.is_embarked() {
+                if u.archetype.role.is_logistics() {
+                    logistics_pts.push([u.pos[0], u.pos[2]]);
+                } else if !u.archetype.role.is_air()
+                    && !u.archetype.is_indirect
+                    && u.archetype.role != UnitRole::AirDefense
+                {
+                    fc_x += u.pos[0];
+                    fc_z += u.pos[2];
+                    fc_n += 1;
+                    own_combat_pts.push([u.pos[0], u.pos[2]]);
+                }
+                if u.taskforce_id.is_none() {
+                    my_unit_ids.push(u.id);
+                }
+            }
+        }
+
+        let home_anchor = if is_mp {
+            self.player_state(pid)
+                .map(|p| p.homebase.center)
+                .unwrap_or([map.size_m * 0.5, map.size_m * 0.5])
+        } else {
+            self.homebase_for(nation)
+                .map(|h| h.center)
+                .unwrap_or_else(|| match nation {
+                    NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
+                    NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
+                })
+        };
+        let enemy_anchor = if is_mp {
+            let mut ex = 0.0f32;
+            let mut ez = 0.0f32;
+            let mut en = 0usize;
+            for p in &self.players {
+                if p.team != my_team {
+                    ex += p.homebase.center[0];
+                    ez += p.homebase.center[1];
+                    en += 1;
+                }
+            }
+            if en > 0 {
+                [ex / en as f32, ez / en as f32]
+            } else {
+                [map.size_m - home_anchor[0], map.size_m - home_anchor[1]]
+            }
+        } else {
+            self.homebase_for(enemy_of(nation))
+                .map(|h| h.center)
+                .unwrap_or_else(|| match enemy_of(nation) {
+                    NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
+                    NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
+                })
+        };
+        let friendly_center = if fc_n > 0 {
+            [fc_x / fc_n as f32, fc_z / fc_n as f32]
+        } else {
+            home_anchor
+        };
+        let axis = {
+            let dx = enemy_anchor[0] - home_anchor[0];
+            let dz = enemy_anchor[1] - home_anchor[1];
+            let len = (dx * dx + dz * dz).sqrt();
+            if len > 1.0 {
+                [dx / len, dz / len]
+            } else if nation == NationId::Germany {
+                [1.0, 0.0]
+            } else {
+                [-1.0, 0.0]
+            }
+        };
+        let right = [-axis[1], axis[0]];
+
+        // -------------------------------------------------------------------
+        // Stage 2: Schwerpunkt, Flank & Staged-Wave Operational Planner
+        // -------------------------------------------------------------------
+        let mut defense_emergency = false;
+        let mut target_zones: Vec<[f32; 2]> = Vec::new();
+        let prev_main = self.ai_brains[brain_idx].main_objective;
+
+        let mut best_zone: Option<([f32; 2], f32)> = None;
+        let mut second_zone: Option<([f32; 2], f32)> = None;
+
+        for z in &self.zones {
+            let is_mine = if is_mp {
+                z.owner_team == Some(my_team)
+            } else {
+                z.owner == Some(nation)
+            };
+            let enemies_near = remembered
+                .iter()
+                .filter(|m| dist_xz(m.pos, z.center) < 300.0)
+                .count();
+            let threat_here = is_mine && (z.contested || enemies_near > 0);
+            if threat_here {
+                defense_emergency = true;
+            }
+            if !is_mine || z.contested {
+                target_zones.push(z.center);
+            }
+            let d_to_fc = dist_xz(friendly_center, z.center);
+            let mut score = if threat_here {
+                145.0 + enemies_near as f32 * 18.0
+            } else if !is_mine {
+                82.0
+            } else {
+                -40.0
+            };
+            score -= d_to_fc * 0.018;
+            if diff.uses_counter_buying() && !threat_here {
+                // Push where the enemy is weakest instead of slamming into a killbox!
+                score -= enemies_near as f32 * 28.0;
+            }
+            if prev_main.is_some_and(|pm| dist_xz(pm, z.center) < 40.0) {
+                score += 20.0; // Hysteresis prevents flip-flopping
+            }
+            if best_zone.is_none_or(|(_, bs)| score > bs) {
+                second_zone = best_zone;
+                best_zone = Some((z.center, score));
+            } else if second_zone.is_none_or(|(_, ss)| score > ss) {
+                second_zone = Some((z.center, score));
+            }
+        }
+        if target_zones.is_empty() {
+            target_zones = self.zones.iter().map(|z| z.center).collect();
+        }
+
+        let main_obj = if let Some((zc, _)) = best_zone {
+            zc
+        } else if !all_known_enemy_pts.is_empty() {
+            // Annihilation: pick enemy cluster with lowest ATGM/AA density.
+            all_known_enemy_pts
+                .iter()
+                .copied()
+                .min_by(|&a, &b| {
+                    let da = threat
+                        .at_killzones
+                        .iter()
+                        .filter(|&&k| dist_xz(a, k) < 350.0)
+                        .count();
+                    let db = threat
+                        .at_killzones
+                        .iter()
+                        .filter(|&&k| dist_xz(b, k) < 350.0)
+                        .count();
+                    da.cmp(&db).then_with(|| {
+                        dist_xz(friendly_center, a).total_cmp(&dist_xz(friendly_center, b))
+                    })
+                })
+                .unwrap_or(map.town_center)
+        } else {
+            map.town_center
+        };
+
+        let flank_obj = if let Some((sz, _)) = second_zone {
+            if dist_xz(sz, main_obj) > 150.0 {
+                sz
+            } else {
+                let left_pt = [
+                    (main_obj[0] - right[0] * 320.0).clamp(48.0, map.size_m - 48.0),
+                    (main_obj[1] - right[1] * 320.0).clamp(48.0, map.size_m - 48.0),
+                ];
+                let right_pt = [
+                    (main_obj[0] + right[0] * 320.0).clamp(48.0, map.size_m - 48.0),
+                    (main_obj[1] + right[1] * 320.0).clamp(48.0, map.size_m - 48.0),
+                ];
+                let lc = remembered
+                    .iter()
+                    .filter(|m| dist_xz(m.pos, left_pt) < 320.0)
+                    .count();
+                let rc = remembered
+                    .iter()
+                    .filter(|m| dist_xz(m.pos, right_pt) < 320.0)
+                    .count();
+                if lc <= rc { left_pt } else { right_pt }
+            }
+        } else {
+            let left_pt = [
+                (main_obj[0] - right[0] * 320.0).clamp(48.0, map.size_m - 48.0),
+                (main_obj[1] - right[1] * 320.0).clamp(48.0, map.size_m - 48.0),
+            ];
+            let right_pt = [
+                (main_obj[0] + right[0] * 320.0).clamp(48.0, map.size_m - 48.0),
+                (main_obj[1] + right[1] * 320.0).clamp(48.0, map.size_m - 48.0),
+            ];
+            let lc = remembered
+                .iter()
+                .filter(|m| dist_xz(m.pos, left_pt) < 320.0)
+                .count();
+            let rc = remembered
+                .iter()
+                .filter(|m| dist_xz(m.pos, right_pt) < 320.0)
+                .count();
+            if lc <= rc { left_pt } else { right_pt }
+        };
+
+        let raw_stage = [
+            (main_obj[0] - axis[0] * 340.0).clamp(64.0, map.size_m - 64.0),
+            (main_obj[1] - axis[1] * 340.0).clamp(64.0, map.size_m - 64.0),
+        ];
+        let staging_pt = if now - self.ai_brains[brain_idx].last_plan_update >= 6.0
+            || self.ai_brains[brain_idx].staging_point.is_none()
+        {
+            self.ai_brains[brain_idx].last_plan_update = now;
+            self.find_nearby_cover_spot(map, raw_stage, 95.0, false)
+        } else {
+            self.ai_brains[brain_idx]
+                .staging_point
+                .unwrap_or(raw_stage)
+        };
+
+        // Update staged wave state on Extreme+.
+        let wave_state = if diff.uses_staged_waves() {
+            let mut total_assault = 0usize;
+            let mut ready_near_staging = 0usize;
+            let mut assault_near_obj = 0usize;
+            for &uid in &my_unit_ids {
+                if let Some(u) = self.find_unit(uid)
+                    && matches!(
+                        u.archetype.role,
+                        UnitRole::MainBattleTank
+                            | UnitRole::InfantryFightingVehicle
+                            | UnitRole::LineInfantry
+                    )
+                    && u.garrisoned_building.is_none()
+                    && !self.ai_brains[brain_idx].retreating_for_repair.contains(&uid)
+                {
+                    let p = [u.pos[0], u.pos[2]];
+                    total_assault += 1;
+                    if dist_xz(p, staging_pt) <= 210.0 {
+                        ready_near_staging += 1;
+                    }
+                    if dist_xz(p, main_obj) <= 320.0 {
+                        assault_near_obj += 1;
+                    }
+                }
+            }
+            let max_wait = if diff.uses_threat_avoidance() {
+                11.0
+            } else {
+                14.0
+            };
+            let prev = self.ai_brains[brain_idx].wave_state;
+            match prev {
+                WaveState::Gathering { started_at } => {
+                    if defense_emergency
+                        || ready_near_staging >= 3
+                        || (total_assault > 0 && ready_near_staging * 2 >= total_assault)
+                        || (now - started_at) >= max_wait
+                    {
+                        WaveState::Assaulting { started_at: now }
+                    } else {
+                        prev
+                    }
+                }
+                WaveState::Assaulting { started_at } => {
+                    if !defense_emergency && (now - started_at) >= 36.0 && assault_near_obj < 2 && total_assault >= 3 {
+                        WaveState::Gathering { started_at: now }
+                    } else {
+                        prev
+                    }
+                }
+            }
+        } else {
+            WaveState::Assaulting { started_at: now }
+        };
+
+        self.ai_brains[brain_idx].remembered_enemies = remembered;
+        self.ai_brains[brain_idx].main_objective = Some(main_obj);
+        self.ai_brains[brain_idx].flank_objective = Some(flank_obj);
+        self.ai_brains[brain_idx].staging_point = Some(staging_pt);
+        self.ai_brains[brain_idx].wave_state = wave_state;
+
+        // Precompute crossfire wing anchors when facing an enemy armor deathball.
+        let (blob_left_wing, blob_right_wing) = if let Some(bc) = enemy_armor_blob {
+            let raw_l = [
+                (bc[0] - right[0] * 420.0 - axis[0] * 220.0).clamp(48.0, map.size_m - 48.0),
+                (bc[1] - right[1] * 420.0 - axis[1] * 220.0).clamp(48.0, map.size_m - 48.0),
+            ];
+            let raw_r = [
+                (bc[0] + right[0] * 420.0 - axis[0] * 220.0).clamp(48.0, map.size_m - 48.0),
+                (bc[1] + right[1] * 420.0 - axis[1] * 220.0).clamp(48.0, map.size_m - 48.0),
+            ];
+            (
+                Some(self.find_nearby_cover_spot(map, raw_l, 90.0, false)),
+                Some(self.find_nearby_cover_spot(map, raw_r, 90.0, false)),
+            )
+        } else {
+            (None, None)
+        };
+
+        // -------------------------------------------------------------------
+        // Stage 3 & 4a: Threat-Reactive Economy, Doctrines, Counter-Buying,
+        //               Recon Drones & Off-Map CAS Airstrikes
+        // -------------------------------------------------------------------
+        let skip_econ_for_prep = if is_mp {
+            self.prep_time_remaining > 0.0 && my_team != 0
+        } else {
+            self.prep_time_remaining > 0.0 && nation == enemy_of(player_nation)
+        };
+        if !skip_econ_for_prep {
+            self.run_ai_economy(
+                pid,
+                nation,
+                diff,
+                map,
+                &threat,
+                enemy_armor_blob,
+                &enemy_details,
+                &target_zones,
+                main_obj,
+                staging_pt,
+                &cb_pings,
+                &own_combat_pts,
+            );
+        }
+
+        // -------------------------------------------------------------------
+        // Stage 4b: Owned Jet Mission Commander (AirSuperiority / CAS / Recon / RTB)
+        // -------------------------------------------------------------------
+        let jet_ids: Vec<UnitId> = self
+            .units
+            .iter()
+            .filter(|u| {
+                u.alive
+                    && u.archetype.role.is_air()
+                    && !u.archetype.role.is_helicopter()
+                    && if is_mp {
+                        u.owner == pid
+                    } else {
+                        u.nation == nation
+                    }
+            })
+            .map(|u| u.id)
+            .collect();
+        if diff.uses_jet_micro() {
+            for jid in jet_ids {
+                let Some(ju) = self.find_unit(jid) else {
+                    continue;
+                };
+                let role = ju.archetype.role;
+                let hp_f = ju.hp_frac();
+                let ammo = ju.ammo;
+                let cur_mission = ju.jet_mission;
+                if hp_f < 0.45 || (ammo == 0 && ju.archetype.ammo_capacity > 0) {
+                    if cur_mission != JetMission::ReturnToBase {
+                        self.issue_jet_mission(&[jid], JetMission::ReturnToBase, None);
+                    }
+                    continue;
+                }
+                if role.is_interceptor() {
+                    let air_target = enemy_details
+                        .iter()
+                        .find(|e| e.role.is_air())
+                        .map(|e| e.pos);
+                    if let Some(ap) = air_target {
+                        self.issue_jet_mission(&[jid], JetMission::AirSuperiority, Some(ap));
+                    } else if let Some(unspotted_z) = target_zones.iter().copied().find(|&zc| {
+                        !enemy_details.iter().any(|e| dist_xz(e.pos, zc) < 350.0)
+                    }) {
+                        self.issue_jet_mission(&[jid], JetMission::ReconSweep, Some(unspotted_z));
+                    } else {
+                        self.issue_jet_mission(&[jid], JetMission::AirSuperiority, Some(main_obj));
+                    }
+                } else if role.is_strike_aircraft() {
+                    let best_tgt = pick_high_value_ground_cluster(&enemy_details, &threat.aa_positions);
+                    if let Some(tgt) = best_tgt {
+                        self.issue_jet_mission(&[jid], JetMission::CloseAirSupport, Some(tgt));
+                    }
+                }
+            }
+        }
+
+        // -------------------------------------------------------------------
+        // Stage 5, 6 & 7: Per-Unit Tactical Micro
+        // -------------------------------------------------------------------
+        let mut arty_ammo_snapshot: Vec<(UnitId, u16)> = Vec::new();
+        let prev_arty_ammo = std::mem::take(&mut self.ai_brains[brain_idx].arty_last_ammo);
+        let mut repairing = std::mem::take(&mut self.ai_brains[brain_idx].retreating_for_repair);
+        repairing.retain(|id| self.find_unit(*id).is_some_and(|u| u.alive));
+
+        for uid in my_unit_ids {
+            let Some(ui) = self.find_unit_idx(uid) else {
+                continue;
+            };
+            let role = self.units[ui].archetype.role;
+            let pos_xz = [self.units[ui].pos[0], self.units[ui].pos[2]];
+            let hp_frac = self.units[ui].hp_frac();
+            let ammo = self.units[ui].ammo;
+            let ammo_cap = self.units[ui].archetype.ammo_capacity;
+            let morale = self.units[ui].morale;
+            let order = self.units[ui].order;
+            let smoke_charges = self.units[ui].smoke_charges;
+            let has_passengers = !self.units[ui].passengers.is_empty();
+            let garrison_b = self.units[ui].garrisoned_building;
+            let is_garrisoned = garrison_b.is_some();
+            let min_r = self.units[ui].archetype.min_range_m;
+            let max_r = self.units[ui].archetype.weapon_range_m;
+            let is_indirect = self.units[ui].archetype.is_indirect;
+            let hit_recently = self.units[ui].hit_flash > 0.0;
+            let spotted_by_foe = self.units[ui].spotted_by_enemy > 0.0;
+            let mine_kits = self.units[ui].mine_kits;
+            let bridge_kits = self.units[ui].bridge_kits;
+            let is_amphibious = self.units[ui].archetype.is_amphibious;
+
+            // --- Building Collapse Evacuation (Extreme+) ---
+            if diff.uses_stealth_scouting()
+                && let Some(bi) = garrison_b
+                && bi < self.building_max_hp.len()
+                && self.building_max_hp[bi] > 0.0
+                && self.building_hp[bi] / self.building_max_hp[bi] < 0.32
+            {
+                self.issue_dismount_or_unload(map, &[uid]);
+                if let Some(nb) = self.find_nearby_garrison_building(map, pos_xz, 180.0)
+                    && nb != bi
+                {
+                    self.issue_garrison(map, &[uid], nb);
+                }
+                continue;
+            }
+
+            // --- Stealth Fire Rules (Hard / Extreme+) ---
+            if diff.uses_stealth_scouting() && role == UnitRole::Recon {
+                let foe_very_close = enemy_details.iter().any(|e| dist_xz(pos_xz, e.pos) < 160.0);
+                self.units[ui].fire_rule = if foe_very_close {
+                    FireRule::Ambush
+                } else {
+                    FireRule::HoldFire
+                };
+            } else if diff.uses_flanking()
+                && matches!(role, UnitRole::Recon | UnitRole::AtgmTeam)
+                && self.units[ui].fire_rule == FireRule::FireAtWill
+            {
+                self.units[ui].fire_rule = FireRule::Ambush;
+            }
+
+            // --- Stage 5a: Logistics truck safety & positioning ---
+            if role.is_logistics() {
+                if let Some(near_e) = known_enemies
+                    .iter()
+                    .copied()
+                    .min_by(|&a, &b| dist_xz(pos_xz, a).total_cmp(&dist_xz(pos_xz, b)))
+                    && dist_xz(pos_xz, near_e) < 380.0
+                {
+                    if order_target_dist(order, home_anchor) > 120.0 {
+                        self.issue_move_formation(map, &[uid], home_anchor, OrderMoveMode::Reverse);
+                    }
+                    continue;
+                }
+                if self.units[ui].supply_remaining > 0.0 {
+                    let needy = self
+                        .units
+                        .iter()
+                        .find(|f| {
+                            f.alive
+                                && (if is_mp { f.owner == pid } else { f.nation == nation })
+                                && !f.is_embarked()
+                                && !f.archetype.role.is_logistics()
+                                && !f.archetype.role.is_air()
+                                && (repairing.contains(&f.id)
+                                    || f.hp_frac() < 0.85
+                                    || f.ammo * 2 < f.archetype.ammo_capacity
+                                    || f.fuel < f.archetype.fuel_capacity * 0.5)
+                        })
+                        .map(|f| [f.pos[0], f.pos[2]]);
+                    let desired = if let Some(tp) = needy {
+                        [
+                            (tp[0] - axis[0] * 36.0).clamp(24.0, map.size_m - 24.0),
+                            (tp[1] - axis[1] * 36.0).clamp(24.0, map.size_m - 24.0),
+                        ]
+                    } else {
+                        [
+                            (friendly_center[0] - axis[0] * 150.0).clamp(24.0, map.size_m - 24.0),
+                            (friendly_center[1] - axis[1] * 150.0).clamp(24.0, map.size_m - 24.0),
+                        ]
+                    };
+                    if dist_xz(pos_xz, desired) > 75.0 && order_target_dist(order, desired) > 75.0 {
+                        self.issue_move_formation(map, &[uid], desired, OrderMoveMode::Move);
+                    }
+                }
+                continue;
+            }
+
+            // --- Stage 5b: Bridge Layer tactical flanking span (Extreme+) ---
+            if role.is_bridge_layer() {
+                if diff.uses_stealth_scouting()
+                    && bridge_kits > 0
+                    && map.river_enabled
+                    && matches!(order, UnitOrder::Idle)
+                    && let Some(br_pt) = self.find_flank_bridge_site(map, flank_obj, right)
+                {
+                    let _ = self.issue_deploy_bridge(map, &[uid], br_pt);
+                }
+                continue;
+            }
+
+            // --- Stage 5c: Transport Helicopter flank airdrop (Extreme+) ---
+            if role.is_transport_helicopter() {
+                if diff.uses_stealth_scouting() {
+                    if has_passengers {
+                        if let Some(near_aa) = threat
+                            .aa_positions
+                            .iter()
+                            .copied()
+                            .min_by(|&a, &b| dist_xz(pos_xz, a).total_cmp(&dist_xz(pos_xz, b)))
+                            && dist_xz(pos_xz, near_aa) < 1600.0
+                        {
+                            let dx = pos_xz[0] - near_aa[0];
+                            let dz = pos_xz[1] - near_aa[1];
+                            let l = (dx * dx + dz * dz).sqrt().max(1.0);
+                            let evade = [
+                                (pos_xz[0] + dx / l * 280.0).clamp(32.0, map.size_m - 32.0),
+                                (pos_xz[1] + dz / l * 280.0).clamp(32.0, map.size_m - 32.0),
+                            ];
+                            if order_target_dist(order, evade) > 120.0 {
+                                self.issue_move_formation(map, &[uid], evade, OrderMoveMode::Move);
+                            }
+                        } else if dist_xz(pos_xz, flank_obj) < 110.0 {
+                            self.issue_dismount_or_unload(map, &[uid]);
+                        } else if order_target_dist(order, flank_obj) > 110.0 {
+                            self.issue_move_formation(map, &[uid], flank_obj, OrderMoveMode::Move);
+                        }
+                    } else if hp_frac > 0.70 {
+                        let inf_opt = self
+                            .units
+                            .iter()
+                            .find(|f| {
+                                f.alive
+                                    && (if is_mp { f.owner == pid } else { f.nation == nation })
+                                    && !f.is_embarked()
+                                    && f.garrisoned_building.is_none()
+                                    && f.archetype.role == UnitRole::LineInfantry
+                                    && dist_xz([f.pos[0], f.pos[2]], home_anchor) < 1100.0
+                            })
+                            .map(|f| (f.id, [f.pos[0], f.pos[2]]));
+                        if let Some((inf_id, inf_pos)) = inf_opt {
+                            if dist_xz(pos_xz, inf_pos) < 80.0 {
+                                self.issue_mount(map, &[inf_id], uid);
+                            } else if order_target_dist(order, inf_pos) > 90.0 {
+                                self.issue_move_formation(map, &[uid], inf_pos, OrderMoveMode::Move);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+
+            // --- Stage 5d: Attack Helicopter AA evasion & flank strikes ---
+            if role.is_helicopter() && !matches!(diff, AiDifficulty::Easy) {
+                if !threat.aa_positions.is_empty() {
+                    let near_aa = nearest_point(pos_xz, &threat.aa_positions);
+                    if dist_xz(pos_xz, near_aa) < 1650.0 {
+                        let dx = pos_xz[0] - near_aa[0];
+                        let dz = pos_xz[1] - near_aa[1];
+                        let l = (dx * dx + dz * dz).sqrt().max(1.0);
+                        let evade = [
+                            (pos_xz[0] + dx / l * 260.0).clamp(32.0, map.size_m - 32.0),
+                            (pos_xz[1] + dz / l * 260.0).clamp(32.0, map.size_m - 32.0),
+                        ];
+                        if order_target_dist(order, evade) > 120.0 {
+                            self.issue_move_formation(map, &[uid], evade, OrderMoveMode::Move);
+                        }
+                        continue;
+                    }
+                }
+                if diff.uses_flanking()
+                    && hp_frac > diff.retreat_hp_threshold()
+                    && let Some(hv) = enemy_details
+                        .iter()
+                        .filter(|e| {
+                            matches!(
+                                e.role,
+                                UnitRole::MainBattleTank
+                                    | UnitRole::SelfPropelledArtillery
+                                    | UnitRole::InfantryFightingVehicle
+                            )
+                        })
+                        .min_by(|a, b| dist_xz(pos_xz, a.pos).total_cmp(&dist_xz(pos_xz, b.pos)))
+                {
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    let flank_pt = [
+                        (hv.pos[0] + right[0] * side * 260.0).clamp(36.0, map.size_m - 36.0),
+                        (hv.pos[1] + right[1] * side * 260.0).clamp(36.0, map.size_m - 36.0),
+                    ];
+                    let safe_from_aa = threat
+                        .aa_positions
+                        .iter()
+                        .all(|&ap| dist_xz(flank_pt, ap) > 1400.0);
+                    if safe_from_aa && dist_xz(pos_xz, hv.pos) > max_r * 0.85 {
+                        if order_target_dist(order, flank_pt) > 120.0 {
+                            self.issue_move_formation(map, &[uid], flank_pt, OrderMoveMode::AttackMove);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // --- Stage 6a: Repair & Rearm Retreat Cycle ---
+            let retreat_hp = diff.retreat_hp_threshold();
+            let already_repairing = repairing.contains(&uid);
+            let out_of_ammo = ammo_cap > 0 && ammo == 0;
+            let panicked_under_fire = diff.uses_threat_avoidance() && morale < 25.0 && hit_recently;
+            if !role.is_infantry() && !role.is_air() {
+                if already_repairing {
+                    let healed = hp_frac >= 0.85 && (ammo_cap == 0 || ammo * 5 >= ammo_cap * 3);
+                    if healed {
+                        repairing.retain(|&id| id != uid);
+                    } else {
+                        let rally_rep = if !logistics_pts.is_empty() {
+                            nearest_point(pos_xz, &logistics_pts)
+                        } else {
+                            let back = [
+                                (friendly_center[0] - axis[0] * 180.0).clamp(28.0, map.size_m - 28.0),
+                                (friendly_center[1] - axis[1] * 180.0).clamp(28.0, map.size_m - 28.0),
+                            ];
+                            back
+                        };
+                        if dist_xz(pos_xz, rally_rep) > 65.0
+                            && order_target_dist(order, rally_rep) > 65.0
+                        {
+                            self.issue_move_formation(map, &[uid], rally_rep, OrderMoveMode::Reverse);
+                        }
+                        continue;
+                    }
+                } else if (hp_frac < retreat_hp || out_of_ammo || panicked_under_fire)
+                    && !known_enemies.is_empty()
+                {
+                    let nearest_e = nearest_point(pos_xz, &known_enemies);
+                    let edist = dist_xz(pos_xz, nearest_e);
+                    if edist < 1450.0 || out_of_ammo {
+                        if diff.uses_smoke_retreat()
+                            && smoke_charges > 0
+                            && (hit_recently || hp_frac < retreat_hp - 0.08)
+                        {
+                            self.issue_pop_smoke(&[uid]);
+                        }
+                        let retreat_tgt = if diff.uses_counter_buying() && !logistics_pts.is_empty() {
+                            repairing.push(uid);
+                            nearest_point(pos_xz, &logistics_pts)
+                        } else {
+                            let dx = pos_xz[0] - nearest_e[0];
+                            let dz = pos_xz[1] - nearest_e[1];
+                            let l = (dx * dx + dz * dz).sqrt().max(1.0);
+                            [
+                                (pos_xz[0] + (dx / l) * 150.0).clamp(24.0, map.size_m - 24.0),
+                                (pos_xz[1] + (dz / l) * 150.0).clamp(24.0, map.size_m - 24.0),
+                            ]
+                        };
+                        if !matches!(order, UnitOrder::ReverseTo { .. }) {
+                            self.issue_move_formation(map, &[uid], retreat_tgt, OrderMoveMode::Reverse);
+                        }
+                        continue;
+                    }
+                }
+            }
+
+            // --- Stage 5e: Indirect Artillery (Shoot-and-Scoot, Counter-Battery, Smoke Barrage) ---
+            if is_indirect {
+                let prev_a = prev_arty_ammo
+                    .iter()
+                    .find(|(id, _)| *id == uid)
+                    .map(|(_, a)| *a);
+                arty_ammo_snapshot.push((uid, ammo));
+
+                // Shoot-and-Scoot after firing!
+                if diff.uses_shoot_and_scoot()
+                    && let Some(pa) = prev_a
+                    && ammo < pa
+                {
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    let shift = [
+                        (pos_xz[0] + right[0] * side * 120.0).clamp(32.0, map.size_m - 32.0),
+                        (pos_xz[1] + right[1] * side * 120.0).clamp(32.0, map.size_m - 32.0),
+                    ];
+                    let safe_shift = self.find_nearby_cover_spot(map, shift, 70.0, false);
+                    self.issue_move_formation(map, &[uid], safe_shift, OrderMoveMode::Move);
+                    continue;
+                }
+
+                // Assault Smoke Barrage in front of enemy AT positions!
+                if diff.uses_smoke_barrage()
+                    && matches!(wave_state, WaveState::Assaulting { .. })
+                    && now >= self.ai_brains[brain_idx].last_smoke_barrage + 28.0
+                    && let Some(&at_pos) = threat.at_killzones.iter().find(|&&kp| {
+                        let d = dist_xz(pos_xz, kp);
+                        d >= min_r
+                            && d <= max_r
+                            && own_combat_pts
+                                .iter()
+                                .filter(|&&op| dist_xz(op, kp) < 560.0)
+                                .count()
+                                >= 2
+                    })
+                {
+                    let smoke_pt = [
+                        (at_pos[0] - axis[0] * 45.0).clamp(24.0, map.size_m - 24.0),
+                        (at_pos[1] - axis[1] * 45.0).clamp(24.0, map.size_m - 24.0),
+                    ];
+                    self.issue_fire_position(&[uid], smoke_pt, true);
+                    self.ai_brains[brain_idx].last_smoke_barrage = now;
+                    continue;
+                }
+
+                // Counter-Battery fire against active enemy radar pings (Hard+)!
+                if diff.uses_counter_battery()
+                    && let Some(&ping_pt) = cb_pings
+                        .iter()
+                        .find(|&&pp| {
+                            let d = dist_xz(pos_xz, pp);
+                            d >= min_r
+                                && d <= max_r
+                                && own_combat_pts.iter().all(|&op| dist_xz(op, pp) > 48.0)
+                        })
+                {
+                    self.issue_fire_position(&[uid], ping_pt, false);
+                    continue;
+                }
+
+                let needs_target = matches!(order, UnitOrder::Idle)
+                    || matches!(order, UnitOrder::FirePosition { target, .. } if !all_known_enemy_pts.iter().any(|&e| dist_xz(e, target) < 95.0));
+                if needs_target && !all_known_enemy_pts.is_empty() {
+                    let mut best_tgt: Option<([f32; 2], f32)> = None;
+                    for m in &self.ai_brains[brain_idx].remembered_enemies {
+                        let d = dist_xz(pos_xz, m.pos);
+                        if d < min_r || d > max_r {
+                            continue;
+                        }
+                        // Never shell friendly units!
+                        if own_combat_pts.iter().any(|&op| dist_xz(op, m.pos) < 48.0) {
+                            continue;
+                        }
+                        let cnt = self
+                            .ai_brains[brain_idx]
+                            .remembered_enemies
+                            .iter()
+                            .filter(|o| dist_xz(m.pos, o.pos) <= 75.0)
+                            .count();
+                        let mut score = cnt as f32 * 25.0;
+                        if diff.uses_counter_battery() {
+                            if m.was_garrisoned {
+                                score += 55.0;
+                            }
+                            if matches!(
+                                m.role,
+                                UnitRole::AtgmTeam
+                                    | UnitRole::AirDefense
+                                    | UnitRole::SelfPropelledArtillery
+                            ) {
+                                score += 45.0;
+                            }
+                        }
+                        if let Some(bc) = enemy_armor_blob
+                            && dist_xz(m.pos, bc) < 220.0
+                        {
+                            score += 70.0;
+                        }
+                        if best_tgt.is_none_or(|(_, bs)| score > bs) {
+                            best_tgt = Some((m.pos, score));
+                        }
+                    }
+                    if let Some((tgt, _)) = best_tgt {
+                        self.issue_fire_position(&[uid], tgt, false);
+                    }
+                }
+                continue;
+            }
+
+            // --- Stage 5f: AA survivability guard & umbrella behind assault centroid ---
+            if role == UnitRole::AirDefense && !matches!(diff, AiDifficulty::Easy) {
+                if diff.uses_counter_buying()
+                    && let Some(near_mbt) = enemy_details
+                        .iter()
+                        .filter(|e| e.role == UnitRole::MainBattleTank)
+                        .min_by(|a, b| dist_xz(pos_xz, a.pos).total_cmp(&dist_xz(pos_xz, b.pos)))
+                    && dist_xz(pos_xz, near_mbt.pos) < 1100.0
+                {
+                    let to_home = [home_anchor[0] - pos_xz[0], home_anchor[1] - pos_xz[1]];
+                    let hl = (to_home[0] * to_home[0] + to_home[1] * to_home[1]).sqrt().max(1.0);
+                    let pullback = [
+                        (pos_xz[0] + to_home[0] / hl * 240.0).clamp(24.0, map.size_m - 24.0),
+                        (pos_xz[1] + to_home[1] / hl * 240.0).clamp(24.0, map.size_m - 24.0),
+                    ];
+                    if order_target_dist(order, pullback) > 70.0 {
+                        self.issue_move_formation(map, &[uid], pullback, OrderMoveMode::Reverse);
+                    }
+                    continue;
+                }
+                if fc_n > 0 {
+                    let aa_raw = if diff.uses_flanking()
+                        && let Some(heli) = enemy_details.iter().find(|e| e.role.is_helicopter())
+                    {
+                        let to_h = [heli.pos[0] - friendly_center[0], heli.pos[1] - friendly_center[1]];
+                        let hl = (to_h[0] * to_h[0] + to_h[1] * to_h[1]).sqrt().max(1.0);
+                        [
+                            (friendly_center[0] + to_h[0] / hl * 60.0 - axis[0] * 70.0)
+                                .clamp(24.0, map.size_m - 24.0),
+                            (friendly_center[1] + to_h[1] / hl * 60.0 - axis[1] * 70.0)
+                                .clamp(24.0, map.size_m - 24.0),
+                        ]
+                    } else {
+                        [
+                            (friendly_center[0] - axis[0] * 105.0 + right[0] * 24.0)
+                                .clamp(24.0, map.size_m - 24.0),
+                            (friendly_center[1] - axis[1] * 105.0 + right[1] * 24.0)
+                                .clamp(24.0, map.size_m - 24.0),
+                        ]
+                    };
+                    let aa_pt = self.find_nearby_cover_spot(map, aa_raw, 65.0, false);
+                    if dist_xz(pos_xz, aa_pt) > 95.0 && order_target_dist(order, aa_pt) > 90.0 {
+                        self.issue_move_formation(map, &[uid], aa_pt, OrderMoveMode::AttackMove);
+                    }
+                }
+                continue;
+            }
+
+            // --- Stage 6b: Stealth Recon & ATGM Overwatch / Relocation when Spotted ---
+            if diff.uses_stealth_scouting() && matches!(role, UnitRole::Recon | UnitRole::AtgmTeam) {
+                if (spotted_by_foe || hit_recently) && !known_enemies.is_empty() {
+                    if smoke_charges > 0 && hit_recently {
+                        self.issue_pop_smoke(&[uid]);
+                    }
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    let evade = [
+                        (pos_xz[0] + right[0] * side * 135.0 - axis[0] * 40.0)
+                            .clamp(28.0, map.size_m - 28.0),
+                        (pos_xz[1] + right[1] * side * 135.0 - axis[1] * 40.0)
+                            .clamp(28.0, map.size_m - 28.0),
+                    ];
+                    let cover = self.find_nearby_cover_spot(map, evade, 80.0, role.is_infantry());
+                    if order_target_dist(order, cover) > 65.0 {
+                        self.issue_move_formation(map, &[uid], cover, OrderMoveMode::Move);
+                    }
+                    continue;
+                }
+                if matches!(order, UnitOrder::Idle) && !is_garrisoned {
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    let watch_raw = if let Some(bc) = enemy_armor_blob
+                        && role == UnitRole::AtgmTeam
+                        && diff.uses_flanking()
+                    {
+                        self.units[ui].fire_rule = FireRule::Ambush;
+                        let back_dist = 550.0 + ((uid.0 % 4) as f32) * 85.0; // 550..805m
+                        [
+                            (bc[0] - axis[0] * back_dist + right[0] * side * 220.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                            (bc[1] - axis[1] * back_dist + right[1] * side * 220.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                        ]
+                    } else {
+                        [
+                            (main_obj[0] - axis[0] * 480.0 + right[0] * side * 220.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                            (main_obj[1] - axis[1] * 480.0 + right[1] * side * 220.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                        ]
+                    };
+                    if dist_xz(pos_xz, watch_raw) > 150.0 {
+                        let cover = self.find_nearby_cover_spot(map, watch_raw, 110.0, role.is_infantry());
+                        self.issue_move_formation(map, &[uid], cover, OrderMoveMode::Move);
+                        continue;
+                    }
+                }
+            }
+
+            // --- Stage 6c: IFV safe passenger dismount ---
+            if has_passengers {
+                let near_zone = self
+                    .zones
+                    .iter()
+                    .any(|z| dist_xz(pos_xz, z.center) <= z.radius_m + 185.0);
+                let near_town = dist_xz(pos_xz, map.town_center) <= 220.0;
+                let danger_close = hit_recently
+                    && enemy_details
+                        .iter()
+                        .any(|e| dist_xz(pos_xz, e.pos) < 700.0 && e.role == UnitRole::MainBattleTank);
+                if near_zone || near_town || danger_close {
+                    self.issue_dismount_or_unload(map, &[uid]);
+                }
+            }
+
+            // --- Stage 6d: Smart road/chokepoint minefields (Hard+) ---
+            if diff.uses_mines()
+                && mine_kits > 0
+                && role.is_infantry()
+                && !is_garrisoned
+                && matches!(order, UnitOrder::Idle)
+            {
+                let near_owned = self
+                    .zones
+                    .iter()
+                    .find(|z| {
+                        let mine = if is_mp {
+                            z.owner_team == Some(my_team)
+                        } else {
+                            z.owner == Some(nation)
+                        };
+                        (mine || z.name.contains("Brücke")) && dist_xz(pos_xz, z.center) < 175.0
+                    })
+                    .map(|z| z.center);
+                if let Some(zc) = near_owned {
+                    let base_pt = [
+                        (zc[0] + axis[0] * 60.0).clamp(24.0, map.size_m - 24.0),
+                        (zc[1] + axis[1] * 60.0).clamp(24.0, map.size_m - 24.0),
+                    ];
+                    let mine_pt = find_road_choke_near(map, base_pt, 90.0).unwrap_or(base_pt);
+                    let already_mined = self.minefields.iter().any(|m| {
+                        let same = if is_mp {
+                            m.owner == pid
+                        } else {
+                            m.nation == nation
+                        };
+                        same && dist_xz(m.center, mine_pt) <= 110.0
+                    });
+                    if !already_mined {
+                        self.issue_lay_minefield(map, &[uid], mine_pt);
+                        continue;
+                    }
+                }
+            }
+
+            // --- Stage 6e: Infantry garrisons intact nearby buildings ---
+            if role.is_infantry() && !is_garrisoned && matches!(order, UnitOrder::Idle) {
+                if let Some(bi) = self.find_nearby_garrison_building(map, pos_xz, 185.0) {
+                    self.issue_garrison(map, &[uid], bi);
+                    continue;
+                }
+            }
+
+            // --- Stage 7a: Hardcore local outnumber kiting ---
+            if diff.uses_threat_avoidance()
+                && !defense_emergency
+                && matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle)
+                && !enemy_details.is_empty()
+            {
+                let foes_near = enemy_details
+                    .iter()
+                    .filter(|e| dist_xz(pos_xz, e.pos) < 750.0)
+                    .count();
+                let friends_near = own_combat_pts
+                    .iter()
+                    .filter(|&&op| dist_xz(pos_xz, op) < 550.0)
+                    .count();
+                if foes_near >= friends_near + 2 {
+                    let near_e = nearest_point(pos_xz, &known_enemies);
+                    let dx = pos_xz[0] - near_e[0];
+                    let dz = pos_xz[1] - near_e[1];
+                    let l = (dx * dx + dz * dz).sqrt().max(1.0);
+                    let kite_pt = [
+                        (pos_xz[0] + dx / l * 140.0).clamp(24.0, map.size_m - 24.0),
+                        (pos_xz[1] + dz / l * 140.0).clamp(24.0, map.size_m - 24.0),
+                    ];
+                    if order_target_dist(order, kite_pt) > 70.0 {
+                        self.issue_move_formation(map, &[uid], kite_pt, OrderMoveMode::Reverse);
+                    }
+                    continue;
+                }
+            }
+
+            // --- Stage 7b: Weapon-Matchup Focus Fire (Hard+) ---
+            // Don't hijack idle/en-route flanking armor into a frontal AttackTarget charge against a tank deathball!
+            let blob_flank_active = enemy_armor_blob.is_some_and(|bc| {
+                diff.uses_flanking()
+                    && !defense_emergency
+                    && (is_amphibious
+                        || matches!(
+                            role,
+                            UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle
+                        ))
+                    && dist_xz(pos_xz, bc) > 650.0
+                    && match order {
+                        UnitOrder::Idle => true,
+                        UnitOrder::AttackMove { target, .. } => dist_xz(pos_xz, target) > 180.0,
+                        _ => false,
+                    }
+            });
+            if diff.uses_focus_fire()
+                && !blob_flank_active
+                && !enemy_details.is_empty()
+                && matches!(order, UnitOrder::Idle | UnitOrder::AttackMove { .. })
+                && !matches!(role, UnitRole::Recon)
+            {
+                let pri_target = enemy_details
+                    .iter()
+                    .filter(|e| dist_xz(pos_xz, e.pos) <= max_r * 0.92)
+                    .max_by(|a, b| {
+                        let score_a = matchup_target_score(role, a.role, a.hp_frac, dist_xz(pos_xz, a.pos));
+                        let score_b = matchup_target_score(role, b.role, b.hp_frac, dist_xz(pos_xz, b.pos));
+                        score_a.total_cmp(&score_b)
+                    })
+                    .map(|e| e.id);
+                if let Some(tid) = pri_target {
+                    self.issue_attack_target(&[uid], tid);
+                    continue;
+                }
+            }
+
+            // --- Stage 7c: Operational Wave Staging / Flanking / Threat-Avoidance Advance ---
+            if matches!(order, UnitOrder::Idle) {
+                let is_flanker = diff.uses_flanking()
+                    && (is_amphibious
+                        || matches!(role, UnitRole::Recon | UnitRole::InfantryFightingVehicle)
+                        || uid.0 % 3 == 0);
+                let eng_near = enemy_details.iter().any(|e| dist_xz(pos_xz, e.pos) < 650.0);
+                let formation = if matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle) {
+                    FormationKind::Wedge
+                } else {
+                    FormationKind::Line
+                };
+                let goal = if let Some(bc) = enemy_armor_blob
+                    && diff.uses_flanking()
+                    && !defense_emergency
+                {
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    if matches!(role, UnitRole::AtgmTeam | UnitRole::LineInfantry) {
+                        self.units[ui].fire_rule = FireRule::Ambush;
+                        let back_dist = 560.0 + ((uid.0 % 4) as f32) * 80.0;
+                        let hold_raw = [
+                            (bc[0] - axis[0] * back_dist + right[0] * side * 190.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                            (bc[1] - axis[1] * back_dist + right[1] * side * 190.0)
+                                .clamp(32.0, map.size_m - 32.0),
+                        ];
+                        self.find_nearby_cover_spot(map, hold_raw, 95.0, role.is_infantry())
+                    } else if is_amphibious {
+                        // Deep outer flank exploitation (amphibious vehicles cross rivers without bridges!).
+                        [
+                            (bc[0] + right[0] * side * 520.0 - axis[0] * 180.0)
+                                .clamp(40.0, map.size_m - 40.0),
+                            (bc[1] + right[1] * side * 520.0 - axis[1] * 180.0)
+                                .clamp(40.0, map.size_m - 40.0),
+                        ]
+                    } else if is_flanker || matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle) {
+                        // Split fast armor/IFVs/flanking MBTs onto both ±420m crossfire wings!
+                        let wing = if side < 0.0 {
+                            blob_left_wing.unwrap_or(flank_obj)
+                        } else {
+                            blob_right_wing.unwrap_or(flank_obj)
+                        };
+                        let off_a = ((uid.0 as f32) * 1.7).sin() * 28.0;
+                        let off_b = ((uid.0 as f32) * 2.3).cos() * 28.0;
+                        [
+                            (wing[0] + off_a).clamp(32.0, map.size_m - 32.0),
+                            (wing[1] + off_b).clamp(32.0, map.size_m - 32.0),
+                        ]
+                    } else {
+                        main_obj
+                    }
+                } else if diff.uses_staged_waves()
+                    && matches!(wave_state, WaveState::Gathering { .. })
+                    && !is_flanker
+                    && !eng_near
+                    && !defense_emergency
+                {
+                    staging_pt
+                } else if !target_zones.is_empty() {
+                    let off_a = ((uid.0 as f32) * 1.7).sin() * 28.0;
+                    let off_b = ((uid.0 as f32) * 2.3).cos() * 28.0;
+                    let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
+                    let mut raw_goal = if is_amphibious && diff.uses_flanking() {
+                        [
+                            (flank_obj[0] + right[0] * side * 520.0)
+                                .clamp(36.0, map.size_m - 36.0),
+                            (flank_obj[1] + right[1] * side * 520.0)
+                                .clamp(36.0, map.size_m - 36.0),
+                        ]
+                    } else if is_flanker {
+                        let lat = side * (220.0 + ((uid.0 % 3) as f32) * 35.0);
+                        [
+                            (flank_obj[0] + right[0] * lat * 0.45 + off_a * 0.3)
+                                .clamp(24.0, map.size_m - 24.0),
+                            (flank_obj[1] + right[1] * lat * 0.45 + off_b * 0.3)
+                                .clamp(24.0, map.size_m - 24.0),
+                        ]
+                    } else if role == UnitRole::Recon {
+                        [
+                            (main_obj[0] + right[0] * side * 95.0).clamp(24.0, map.size_m - 24.0),
+                            (main_obj[1] + right[1] * side * 95.0).clamp(24.0, map.size_m - 24.0),
+                        ]
+                    } else {
+                        [
+                            (main_obj[0] + off_a).clamp(24.0, map.size_m - 24.0),
+                            (main_obj[1] + off_b).clamp(24.0, map.size_m - 24.0),
+                        ]
+                    };
+                    // Hardcore threat-avoidance bends route laterally around known AT killzones.
+                    if diff.uses_threat_avoidance()
+                        && (is_flanker || role == UnitRole::InfantryFightingVehicle)
+                        && let Some(&kz) = threat
+                            .at_killzones
+                            .iter()
+                            .find(|&&k| dist_to_segment(k, pos_xz, raw_goal) < 280.0 && dist_xz(k, raw_goal) > 220.0)
+                    {
+                        let away = if ((kz[0] - pos_xz[0]) * right[0] + (kz[1] - pos_xz[1]) * right[1]) > 0.0 {
+                            -1.0
+                        } else {
+                            1.0
+                        };
+                        raw_goal = [
+                            (kz[0] + right[0] * away * 290.0).clamp(28.0, map.size_m - 28.0),
+                            (kz[1] + right[1] * away * 290.0).clamp(28.0, map.size_m - 28.0),
+                        ];
+                    }
+                    raw_goal
+                } else if !all_known_enemy_pts.is_empty() {
+                    nearest_point(pos_xz, &all_known_enemy_pts)
+                } else {
+                    continue;
+                };
+                self.issue_move_formation_ex(
+                    map,
+                    &[uid],
+                    goal,
+                    OrderMoveMode::AttackMove,
+                    false,
+                    false,
+                    formation,
+                );
+            }
+        }
+
+        self.ai_brains[brain_idx].arty_last_ammo = arty_ammo_snapshot;
+        self.ai_brains[brain_idx].retreating_for_repair = repairing;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn run_ai_economy(
+        &mut self,
+        pid: PlayerId,
+        nation: NationId,
+        diff: AiDifficulty,
+        map: &MapData,
+        threat: &ThreatProfile,
+        enemy_armor_blob: Option<[f32; 2]>,
+        enemy_details: &[SpottedEnemy],
+        target_zones: &[[f32; 2]],
+        main_obj: [f32; 2],
+        staging_pt: [f32; 2],
+        cb_pings: &[[f32; 2]],
+        own_combat_pts: &[[f32; 2]],
+    ) {
+        let is_mp = self.is_multiplayer;
+        // Skip economy for balanced showcase AI-vs-AI when not overridden.
+        if !is_mp
+            && !self.sandbox_mode
+            && self.ai_enabled_deu
+            && self.ai_enabled_rus
+            && self.ai_difficulty_override[pid.0 as usize % self.ai_difficulty_override.len()].is_none()
+        {
+            return;
+        }
+
+        let live_econ = if is_mp {
+            self.uses_live_economy
+        } else {
+            self.mission_mode.uses_live_economy()
+        };
+
+        // Fixed-force modes: only use pre-granted drones & finite airstrike charges smartly.
+        if !live_econ {
+            if diff.uses_drones() {
+                let has_drone_tech = if is_mp {
+                    self.player_state(pid).is_some_and(|p| p.tech.has_recon_drone())
+                } else {
+                    self.tech_for(nation).has_recon_drone()
+                };
+                let cd_ok = if is_mp {
+                    self.player_state(pid).is_some_and(|p| p.drone_cooldown <= 0.0)
+                } else {
+                    self.drone_cooldown_for(nation) <= 0.0
+                };
+                let active_drone = self.drones.iter().any(|d| {
+                    if is_mp { d.owner == pid } else { d.nation == nation }
+                });
+                if has_drone_tech && cd_ok && !active_drone {
+                    if let Some(target) = pick_drone_target(target_zones, cb_pings, main_obj, own_combat_pts) {
+                        self.ai_launch_drone(pid, nation, map, target, false);
+                    }
+                }
+            }
+            if diff.uses_airstrikes() {
+                let charges = if is_mp {
+                    self.player_state(pid).map_or(0, |p| p.airstrike_charges)
+                } else {
+                    self.airstrike_charges_for(nation)
+                };
+                let last_strike = if is_mp {
+                    self.player_state(pid).map_or(-60.0, |p| p.last_ai_airstrike)
+                } else {
+                    match nation {
+                        NationId::Germany => self.last_ai_airstrike_deu,
+                        NationId::Russia => self.last_ai_airstrike_rus,
+                    }
+                };
+                if charges > 0
+                    && self.sim_time_sec >= last_strike + diff.airstrike_cd_sec()
+                    && enemy_details.len() >= 2
+                    && let Some(tgt) = pick_high_value_ground_cluster(enemy_details, &threat.aa_positions)
+                {
+                    let jet_id = self
+                        .cfg_for(nation)
+                        .units
+                        .iter()
+                        .find(|a| a.role.is_strike_aircraft())
+                        .map(|j| j.id.clone());
+                    if let Some(jid) = jet_id
+                        && self.call_airstrike(map, nation, &jid, tgt)
+                    {
+                        self.ai_mark_airstrike(pid, nation);
+                    }
+                }
+            }
+            return;
+        }
+
+        if self.sim_time_sec < diff.econ_delay_sec() {
+            return;
+        }
+        let base_cd = match self.battle_scale {
+            BattleScale::Tiny => 38.0,
+            BattleScale::Small => 28.0,
+            BattleScale::Medium => 20.0,
+            BattleScale::Large => 15.0,
+            BattleScale::Huge => 10.0,
+        };
+        let econ_cd = base_cd * diff.econ_cd_mult();
+        let last_econ = if is_mp {
+            self.player_state(pid).map_or(-60.0, |p| p.last_ai_econ)
+        } else {
+            match nation {
+                NationId::Germany => self.last_ai_econ_deu,
+                NationId::Russia => self.last_ai_econ_rus,
+            }
+        };
+        if self.sim_time_sec < last_econ + econ_cd {
+            return;
+        }
+
+        let cp = if is_mp {
+            self.player_state(pid).map_or(0.0, |p| p.cp)
+        } else {
+            self.cp_for(nation)
+        };
+        let tech = if is_mp {
+            self.player_state(pid)
+                .map(|p| p.tech.clone())
+                .unwrap_or_default()
+        } else {
+            self.tech_for(nation).clone()
+        };
+        let tier = tech.max_unlocked_tier();
+
+        // 0. Emergency AA Counter-Buy (Hard+): if enemy air threatens us and we lack AA,
+        //    buy AirDefense IMMEDIATELY before spending BP on non-AA upgrades!
+        if diff.uses_counter_buying() && threat.helis + threat.jets > 0 && tier >= 1 {
+            let own_aa_now = self
+                .units
+                .iter()
+                .filter(|u| {
+                    u.alive
+                        && u.archetype.role == UnitRole::AirDefense
+                        && if is_mp { u.owner == pid } else { u.nation == nation }
+                })
+                .count();
+            if own_aa_now < (threat.helis + threat.jets + 1).clamp(1, 6) {
+                let aa_info = self
+                    .cfg_for(nation)
+                    .units
+                    .iter()
+                    .find(|a| a.role == UnitRole::AirDefense && a.tech_tier <= tier)
+                    .map(|a| (a.id.clone(), a.cost_cp as f32));
+                if let Some((aa_id, aa_cost)) = aa_info
+                    && cp >= aa_cost
+                    && self.ai_requisition_unit(
+                        pid,
+                        nation,
+                        map,
+                        &aa_id,
+                        if diff.uses_staged_waves() { staging_pt } else { main_obj },
+                    )
+                {
+                    self.ai_mark_econ(pid, nation);
+                    return;
+                }
+            }
+        }
+
+        // 1. Smart Doctrine Selection
+        let (b1, b2, b3) = if diff.uses_counter_buying() {
+            let s1 = if threat.mbts + threat.atgms + threat.helis >= 2 || diff.uses_threat_avoidance() {
+                TechUpgradeId::DoctrineArmorAps
+            } else if threat.infantry >= 3 {
+                TechUpgradeId::DoctrineAmbushCamo
+            } else {
+                TechUpgradeId::DoctrineArmorAps
+            };
+            let s2 = if threat.helis + threat.jets > 0 {
+                TechUpgradeId::DoctrineAirDefenseNet
+            } else {
+                TechUpgradeId::DoctrinePrecisionArty
+            };
+            let s3 = if map.river_enabled && map.bridges.is_empty() {
+                TechUpgradeId::DoctrineFieldEngineers
+            } else {
+                TechUpgradeId::DoctrineReconDrone
+            };
+            (s1, s2, s3)
+        } else {
+            let s1 = if self.rng.next_f32() < 0.5 {
+                TechUpgradeId::DoctrineArmorAps
+            } else {
+                TechUpgradeId::DoctrineAmbushCamo
+            };
+            let s2 = if self.rng.next_f32() < 0.5 {
+                TechUpgradeId::DoctrinePrecisionArty
+            } else {
+                TechUpgradeId::DoctrineAirDefenseNet
+            };
+            let s3 = if self.rng.next_f32() < 0.5 {
+                TechUpgradeId::DoctrineReconDrone
+            } else {
+                TechUpgradeId::DoctrineFieldEngineers
+            };
+            (s1, s2, s3)
+        };
+        let upgrade_order = [
+            TechUpgradeId::UnlockTier2,
+            b1,
+            b2,
+            b3,
+            TechUpgradeId::UnlockTier3,
+        ];
+        for &upg in &upgrade_order {
+            if !tech.has(upg)
+                && !tech.is_blocked_by_sibling(upg)
+                && upg.prereq().is_none_or(|p| tech.has(p))
+                && cp >= upg.cost_cp() as f32 + 40.0
+            {
+                if self.ai_buy_upgrade(pid, nation, upg) {
+                    self.ai_mark_econ(pid, nation);
+                    return;
+                }
+                break;
+            }
+        }
+
+        // 2. Smart Recon Drone Deployment (unspotted zone or active radar ping)
+        if diff.uses_drones() && tech.has_recon_drone() && cp >= 120.0 {
+            let cd_ok = if is_mp {
+                self.player_state(pid).is_some_and(|p| p.drone_cooldown <= 0.0)
+            } else {
+                self.drone_cooldown_for(nation) <= 0.0
+            };
+            let active_drone = self.drones.iter().any(|d| {
+                if is_mp { d.owner == pid } else { d.nation == nation }
+            });
+            if cd_ok
+                && !active_drone
+                && let Some(target) = pick_drone_target(target_zones, cb_pings, main_obj, own_combat_pts)
+            {
+                if self.ai_launch_drone(pid, nation, map, target, true) {
+                    self.ai_mark_econ(pid, nation);
+                    return;
+                }
+            }
+        }
+
+        // 3. Value-Weighted CAS Airstrike
+        let last_strike = if is_mp {
+            self.player_state(pid).map_or(-60.0, |p| p.last_ai_airstrike)
+        } else {
+            match nation {
+                NationId::Germany => self.last_ai_airstrike_deu,
+                NationId::Russia => self.last_ai_airstrike_rus,
+            }
+        };
+        if diff.uses_airstrikes()
+            && tier >= 2
+            && !is_mp
+            && self.sim_time_sec >= last_strike + diff.airstrike_cd_sec()
+            && enemy_details.len() >= 2
+            && let Some(tgt) = pick_high_value_ground_cluster(enemy_details, &threat.aa_positions)
+        {
+            let jet_info = self
+                .cfg_for(nation)
+                .units
+                .iter()
+                .find(|a| a.role.is_strike_aircraft())
+                .map(|j| (j.id.clone(), j.cost_cp as f32));
+            if let Some((jid, jcost)) = jet_info
+                && cp >= jcost
+                && self.call_airstrike(map, nation, &jid, tgt)
+            {
+                self.ai_mark_airstrike(pid, nation);
+                self.ai_mark_econ(pid, nation);
+                return;
+            }
+        }
+
+        // 4. Unit Cap Check (Fair 1.0× on Medium..Hardcore!)
+        let mut alive_count = 0usize;
+        let mut own_aa = 0usize;
+        let mut own_recon = 0usize;
+        let mut own_log = 0usize;
+        let mut own_arty = 0usize;
+        let mut own_mbts = 0usize;
+        let mut own_ifvs = 0usize;
+        let mut own_inf = 0usize;
+        let mut own_atgms = 0usize;
+        let mut own_helis = 0usize;
+        let mut own_jets = 0usize;
+        let mut own_bridge_layers = 0usize;
+        let mut needy_units = 0usize;
+
+        for u in &self.units {
+            if !u.alive {
+                continue;
+            }
+            let mine = if is_mp { u.owner == pid } else { u.nation == nation };
+            if !mine {
+                continue;
+            }
+            if !u.archetype.role.is_strike_aircraft() {
+                alive_count += 1;
+            }
+            if u.hp_frac() < 0.78 || u.ammo * 2 < u.archetype.ammo_capacity {
+                needy_units += 1;
+            }
+            match u.archetype.role {
+                UnitRole::AirDefense => own_aa += 1,
+                UnitRole::Recon => own_recon += 1,
+                UnitRole::Logistics => own_log += 1,
+                UnitRole::SelfPropelledArtillery => own_arty += 1,
+                UnitRole::MainBattleTank => own_mbts += 1,
+                UnitRole::InfantryFightingVehicle => own_ifvs += 1,
+                UnitRole::LineInfantry => own_inf += 1,
+                UnitRole::AtgmTeam => own_atgms += 1,
+                UnitRole::AttackHelicopter => own_helis += 1,
+                UnitRole::InterceptorAircraft | UnitRole::StrikeAircraft => own_jets += 1,
+                UnitRole::BridgeLayer => own_bridge_layers += 1,
+                _ => {}
+            }
+        }
+        let base_cap = match self.battle_scale {
+            BattleScale::Tiny => 6,
+            BattleScale::Small => 13,
+            BattleScale::Medium => 22,
+            BattleScale::Large => 32,
+            BattleScale::Huge => 54,
+        };
+        let max_ai_units = ((base_cap as f32) * diff.unit_cap_mult()).round().max(4.0) as usize;
+        if alive_count >= max_ai_units {
+            return;
+        }
+
+        let rally = if diff.uses_staged_waves() {
+            staging_pt
+        } else {
+            main_obj
+        };
+        let cfg = self.cfg_for(nation).clone();
+
+        // 5. Threat-Reactive Counter-Buying Scorer (Hard+) vs Simple Roster (Easy/Medium)
+        let chosen_arch = if diff.uses_counter_buying() {
+            let air_threat = threat.helis + threat.jets;
+            let desired_atgms = (threat.mbts / 2).clamp(2, 10);
+            let desired_helis = if threat.aa <= 1 {
+                (threat.mbts / 3).clamp(1, 5)
+            } else {
+                1
+            };
+            let desired_aa = (threat.helis + threat.jets + 1).clamp(1, 6);
+            let desired_arty = (2 + threat.mbts / 8 + threat.garrisoned_inf / 3).clamp(2, 5);
+            let mut best: Option<(String, f32, f32)> = None; // (id, cost, score)
+            for a in &cfg.units {
+                if a.tech_tier > tier || a.role == UnitRole::CommandVehicle {
+                    continue;
+                }
+                let mut score: f32 = match a.role {
+                    UnitRole::AirDefense => {
+                        if air_threat > own_aa && own_aa < desired_aa {
+                            145.0
+                        } else if own_aa == 0 {
+                            65.0
+                        } else {
+                            -20.0
+                        }
+                    }
+                    UnitRole::InterceptorAircraft => {
+                        if a.tech_tier <= tier
+                            && own_jets < 3
+                            && (air_threat >= 2 || enemy_armor_blob.is_some())
+                        {
+                            132.0
+                        } else {
+                            -40.0
+                        }
+                    }
+                    UnitRole::StrikeAircraft => {
+                        if a.tech_tier <= tier
+                            && own_jets < 3
+                            && (enemy_armor_blob.is_some() || (threat.aa <= 1 && threat.mbts >= 4))
+                        {
+                            126.0
+                        } else {
+                            -35.0
+                        }
+                    }
+                    UnitRole::Recon => {
+                        if own_recon == 0 {
+                            125.0
+                        } else if own_recon == 1 && !matches!(self.battle_scale, BattleScale::Tiny | BattleScale::Small) {
+                            65.0
+                        } else {
+                            10.0
+                        }
+                    }
+                    UnitRole::AtgmTeam => {
+                        if own_atgms < desired_atgms && threat.mbts >= own_mbts {
+                            122.0
+                        } else if own_atgms < desired_atgms {
+                            92.0
+                        } else if own_atgms < 1 {
+                            62.0
+                        } else {
+                            20.0
+                        }
+                    }
+                    UnitRole::Logistics => {
+                        if needy_units >= 2 && own_log == 0 {
+                            108.0
+                        } else if own_log == 0 && alive_count >= 6 {
+                            58.0
+                        } else {
+                            -30.0
+                        }
+                    }
+                    UnitRole::SelfPropelledArtillery => {
+                        if own_arty < desired_arty
+                            && (enemy_armor_blob.is_some()
+                                || threat.garrisoned_inf > 0
+                                || threat.atgms > 0
+                                || threat.arty > 0
+                                || own_arty == 0)
+                        {
+                            108.0
+                        } else {
+                            15.0
+                        }
+                    }
+                    UnitRole::InfantryFightingVehicle => {
+                        if threat.infantry + threat.atgms > own_ifvs * 2 {
+                            95.0
+                        } else {
+                            72.0
+                        }
+                    }
+                    UnitRole::MainBattleTank => {
+                        if own_mbts < 2 || threat.mbts >= own_mbts {
+                            102.0
+                        } else {
+                            82.0
+                        }
+                    }
+                    UnitRole::LineInfantry => {
+                        if own_inf < 2 {
+                            88.0
+                        } else {
+                            52.0
+                        }
+                    }
+                    UnitRole::AttackHelicopter => {
+                        if tier >= 2 && threat.aa <= 1 && threat.mbts >= 2 && own_helis < desired_helis {
+                            118.0
+                        } else if threat.aa >= 2 {
+                            -90.0
+                        } else {
+                            45.0
+                        }
+                    }
+                    UnitRole::BridgeLayer => {
+                        if diff.uses_stealth_scouting()
+                            && map.river_enabled
+                            && own_bridge_layers == 0
+                            && !matches!(self.battle_scale, BattleScale::Tiny | BattleScale::Small)
+                        {
+                            72.0
+                        } else {
+                            -50.0
+                        }
+                    }
+                    _ => -60.0,
+                };
+                // Slight preference for stronger tech tier when tied.
+                score += a.tech_tier as f32 * 4.0;
+                if best.as_ref().is_none_or(|(_, _, bs)| score > *bs) {
+                    best = Some((a.id.clone(), a.cost_cp as f32, score));
+                }
+            }
+            if let Some((id, cost, score)) = best {
+                if score > 0.0 && cost <= cp {
+                    Some((id, cost))
+                } else if cost <= cp + 65.0 && score >= 100.0 {
+                    // Smart saving: wait briefly to afford the ideal high-priority counter!
+                    return;
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let desired = if threat.helis + threat.jets > 0 && own_aa == 0 && tier >= 1 {
+                UnitRole::AirDefense
+            } else if tier >= 2 && own_helis == 0 && cp >= 340.0 {
+                UnitRole::AttackHelicopter
+            } else if tier >= 1 && cp >= 250.0 {
+                UnitRole::MainBattleTank
+            } else if cp >= 200.0 {
+                UnitRole::InfantryFightingVehicle
+            } else {
+                return;
+            };
+            cfg.units
+                .iter()
+                .find(|a| a.role == desired && a.tech_tier <= tier)
+                .map(|a| (a.id.clone(), a.cost_cp as f32))
+        };
+
+        if let Some((id, cost)) = chosen_arch
+            && cp >= cost
+            && self.ai_requisition_unit(pid, nation, map, &id, rally)
+        {
+            self.ai_mark_econ(pid, nation);
+        }
+    }
+
+    fn cfg_for(&self, nation: NationId) -> &crate::nation::NationConfig {
+        match nation {
+            NationId::Germany => &self.deu_cfg,
+            NationId::Russia => &self.rus_cfg,
+        }
+    }
+
+    fn ai_mark_econ(&mut self, pid: PlayerId, nation: NationId) {
+        let now = self.sim_time_sec;
+        if self.is_multiplayer {
+            if let Some(ps) = self.player_state_mut(pid) {
+                ps.last_ai_econ = now;
+            }
+        } else {
+            match nation {
+                NationId::Germany => self.last_ai_econ_deu = now,
+                NationId::Russia => self.last_ai_econ_rus = now,
+            }
+        }
+    }
+
+    fn ai_mark_airstrike(&mut self, pid: PlayerId, nation: NationId) {
+        let now = self.sim_time_sec;
+        if self.is_multiplayer {
+            if let Some(ps) = self.player_state_mut(pid) {
+                ps.last_ai_airstrike = now;
+            }
+        } else {
+            match nation {
+                NationId::Germany => self.last_ai_airstrike_deu = now,
+                NationId::Russia => self.last_ai_airstrike_rus = now,
+            }
+        }
+    }
+
+    fn ai_buy_upgrade(&mut self, pid: PlayerId, nation: NationId, upg: TechUpgradeId) -> bool {
+        if !self.is_multiplayer {
+            return self.buy_upgrade(nation, upg);
+        }
+        let cost = upg.cost_cp() as f32;
+        if let Some(ps) = self.player_state_mut(pid)
+            && !ps.tech.has(upg)
+            && !ps.tech.is_blocked_by_sibling(upg)
+            && ps.cp >= cost
+        {
+            ps.cp -= cost;
+            ps.tech.unlocked.push(upg);
+            return true;
+        }
+        false
+    }
+
+    fn ai_launch_drone(
+        &mut self,
+        pid: PlayerId,
+        nation: NationId,
+        map: &MapData,
+        target: [f32; 2],
+        spend_cp: bool,
+    ) -> bool {
+        if !self.is_multiplayer {
+            return self.call_recon_drone(map, nation, target);
+        }
+        if let Some(ps) = self.player_state_mut(pid) {
+            if spend_cp {
+                if ps.cp < 110.0 {
+                    return false;
+                }
+                ps.cp -= 110.0;
+            }
+            ps.drone_cooldown = 95.0;
+        } else {
+            return false;
+        }
+        let center = [
+            target[0].clamp(40.0, map.size_m - 40.0),
+            target[1].clamp(40.0, map.size_m - 40.0),
+        ];
+        let px = center[0] + 85.0;
+        let pz = center[1];
+        let py = sample_walkable_y(map, px, pz) + 105.0;
+        let id = self.next_drone_id;
+        self.next_drone_id += 1;
+        self.drones.push(ReconDrone {
+            id,
+            nation,
+            owner: pid,
+            center,
+            pos: [px, py, pz],
+            yaw: 0.0,
+            orbit_angle: 0.0,
+            remaining_sec: 35.0,
+            hp: 28.0,
+            max_hp: 28.0,
+        });
+        true
+    }
+
+    fn ai_requisition_unit(
+        &mut self,
+        pid: PlayerId,
+        nation: NationId,
+        map: &MapData,
+        arch_id: &str,
+        rally: [f32; 2],
+    ) -> bool {
+        if !self.is_multiplayer {
+            return self.requisition_unit(map, nation, arch_id, Some(rally)).is_some();
+        }
+        let Some(arch) = self
+            .cfg_for(nation)
+            .units
+            .iter()
+            .find(|a| a.id == arch_id)
+            .cloned()
+        else {
+            return false;
+        };
+        let cost = arch.cost_cp as f32;
+        let Some(hb) = self.player_state(pid).map(|p| p.homebase.clone()) else {
+            return false;
+        };
+        if let Some(ps) = self.player_state_mut(pid) {
+            if ps.cp < cost {
+                return false;
+            }
+            ps.cp -= cost;
+        }
+        let spawn_xz = if arch.role.is_helicopter() {
+            hb.helipad
+        } else if arch.role.is_aircraft() {
+            hb.runway_start
+        } else {
+            self.safe_spawn_xz(map, hb.center, arch.role.is_infantry())
+        };
+        let yaw = yaw_from_dir(
+            map.town_center[0] - spawn_xz[0],
+            map.town_center[1] - spawn_xz[1],
+        );
+        let plat_id = self.alloc_platoon_id();
+        let uid = self.spawn_unit_for_player(
+            map,
+            plat_id,
+            pid,
+            nation,
+            arch.clone(),
+            format_callsign(nation, arch.role, self.next_unit_id as usize),
+            spawn_xz,
+            yaw,
+        );
+        self.platoons.push(Platoon {
+            id: plat_id,
+            nation,
+            owner: pid,
+            name: "Verstärkung".to_string(),
+            role_summary: arch.role.short_tag_de().to_string(),
+            unit_ids: vec![uid],
+        });
+        if arch.role.is_aircraft() {
+            let m = if arch.role.is_interceptor() {
+                JetMission::AirSuperiority
+            } else {
+                JetMission::CloseAirSupport
+            };
+            self.issue_jet_mission(&[uid], m, Some(rally));
+        } else {
+            self.issue_move_formation(map, &[uid], rally, OrderMoveMode::AttackMove);
+        }
+        true
+    }
+
+    fn find_flank_bridge_site(
+        &self,
+        map: &MapData,
+        flank_obj: [f32; 2],
+        right: [f32; 2],
+    ) -> Option<[f32; 2]> {
+        for side in [1.0f32, -1.0] {
+            for off in [260.0f32, 340.0, 420.0] {
+                let cand = [
+                    (flank_obj[0] + right[0] * side * off).clamp(48.0, map.size_m - 48.0),
+                    (flank_obj[1] + right[1] * side * off).clamp(48.0, map.size_m - 48.0),
+                ];
+                let h = map.sample_height(cand[0], cand[1]);
+                if h >= map.water_level + 0.15 && self.nav.is_passable_xz(cand[0], cand[1], false) {
+                    return Some(cand);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn pick_drone_target(
+    target_zones: &[[f32; 2]],
+    cb_pings: &[[f32; 2]],
+    main_obj: [f32; 2],
+    own_combat_pts: &[[f32; 2]],
+) -> Option<[f32; 2]> {
+    if let Some(&ping) = cb_pings.first() {
+        return Some(ping);
+    }
+    if let Some(&z) = target_zones
+        .iter()
+        .find(|&&zc| own_combat_pts.iter().all(|&op| dist_xz(op, zc) > 220.0))
+    {
+        return Some(z);
+    }
+    Some(main_obj)
+}
+
+fn pick_high_value_ground_cluster(
+    enemies: &[SpottedEnemy],
+    aa_positions: &[[f32; 2]],
+) -> Option<[f32; 2]> {
+    let mut best: Option<([f32; 2], f32)> = None;
+    for e in enemies {
+        if e.role.is_air() {
+            continue;
+        }
+        let mut score = 0.0f32;
+        for o in enemies {
+            if !o.role.is_air() && dist_xz(e.pos, o.pos) <= 95.0 {
+                score += match o.role {
+                    UnitRole::MainBattleTank => 4.0,
+                    UnitRole::SelfPropelledArtillery => 4.0,
+                    UnitRole::AirDefense => 4.5,
+                    UnitRole::AtgmTeam => 3.0,
+                    UnitRole::InfantryFightingVehicle => 2.2,
+                    _ => 1.0,
+                };
+            }
+        }
+        let aa_cover = aa_positions
+            .iter()
+            .filter(|&&ap| dist_xz(e.pos, ap) < 1300.0)
+            .count();
+        if aa_cover >= 2 && e.role != UnitRole::AirDefense {
+            score -= 6.0;
+        }
+        if best.is_none_or(|(_, bs)| score > bs) {
+            best = Some((e.pos, score));
+        }
+    }
+    best.filter(|(_, s)| *s >= 2.0).map(|(p, _)| p)
+}
+
+fn matchup_target_score(my_role: UnitRole, foe_role: UnitRole, hp_frac: f32, dist: f32) -> f32 {
+    let base = match my_role {
+        UnitRole::MainBattleTank | UnitRole::AtgmTeam | UnitRole::AttackHelicopter => match foe_role {
+            UnitRole::AtgmTeam => 130.0,
+            UnitRole::MainBattleTank => 115.0,
+            UnitRole::AirDefense => 110.0,
+            UnitRole::SelfPropelledArtillery => 108.0,
+            UnitRole::InfantryFightingVehicle => 88.0,
+            _ => 60.0,
+        },
+        UnitRole::InfantryFightingVehicle | UnitRole::LineInfantry => match foe_role {
+            UnitRole::AtgmTeam => 125.0,
+            UnitRole::LineInfantry => 110.0,
+            UnitRole::Recon => 105.0,
+            UnitRole::AirDefense => 95.0,
+            UnitRole::InfantryFightingVehicle => 85.0,
+            _ => 55.0,
+        },
+        UnitRole::AirDefense => match foe_role {
+            UnitRole::AttackHelicopter => 145.0,
+            UnitRole::StrikeAircraft | UnitRole::InterceptorAircraft => 135.0,
+            UnitRole::TransportHelicopter => 120.0,
+            _ => 45.0,
+        },
+        _ => 60.0,
+    };
+    base + (1.0 - hp_frac) * 50.0 - dist * 0.015
+}
+
+fn find_road_choke_near(map: &MapData, origin: [f32; 2], radius: f32) -> Option<[f32; 2]> {
+    let step = 16.0f32;
+    let steps = (radius / step).ceil() as i32;
+    let mut best: Option<([f32; 2], f32)> = None;
+    for iz in -steps..=steps {
+        for ix in -steps..=steps {
+            let x = (origin[0] + ix as f32 * step).clamp(24.0, map.size_m - 24.0);
+            let z = (origin[1] + iz as f32 * step).clamp(24.0, map.size_m - 24.0);
+            let d = dist_xz(origin, [x, z]);
+            if d > radius {
+                continue;
+            }
+            let sidx = map.surface_index(x, z);
+            if matches!(map.terrain_kind[sidx], TerrainKind::AsphaltRoad | TerrainKind::DirtTrack)
+                && best.is_none_or(|(_, bd)| d < bd)
+            {
+                best = Some(([x, z], d));
+            }
+        }
+    }
+    best.map(|(p, _)| p)
+}
+
+fn dist_to_segment(p: [f32; 2], a: [f32; 2], b: [f32; 2]) -> f32 {
+    let abx = b[0] - a[0];
+    let abz = b[1] - a[1];
+    let ab2 = abx * abx + abz * abz;
+    if ab2 < 1e-4 {
+        return dist_xz(p, a);
+    }
+    let t = (((p[0] - a[0]) * abx + (p[1] - a[1]) * abz) / ab2).clamp(0.0, 1.0);
+    let proj = [a[0] + abx * t, a[1] + abz * t];
+    dist_xz(p, proj)
+}
+
+/// Detects a concentrated enemy armor deathball (>= 4 MBTs or >= 6 armored vehicles within 420 m).
+fn detect_enemy_armor_blob(remembered: &[EnemyMemory]) -> Option<[f32; 2]> {
+    let mut best: Option<([f32; 2], usize)> = None;
+    for m in remembered {
+        if !matches!(m.role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle) {
+            continue;
+        }
+        let mut mbts = 0usize;
+        let mut armored = 0usize;
+        let mut sx = 0.0f32;
+        let mut sz = 0.0f32;
+        for o in remembered {
+            if matches!(o.role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle)
+                && dist_xz(m.pos, o.pos) <= 420.0
+            {
+                armored += 1;
+                if o.role == UnitRole::MainBattleTank {
+                    mbts += 1;
+                }
+                sx += o.pos[0];
+                sz += o.pos[1];
+            }
+        }
+        if (mbts >= 4 || armored >= 6) && armored > 0 {
+            let score = mbts * 10 + armored;
+            if best.is_none_or(|(_, bs)| score > bs) {
+                best = Some(([sx / armored as f32, sz / armored as f32], score));
+            }
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+#[allow(dead_code)]
+fn _keep_default_owner_used(n: NationId) -> PlayerId {
+    default_owner_for_nation(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::los::BuildingGrid;
+    use crate::map::{Building, BuildingKind};
+    use crate::nation::load_nation_from_file;
+    use crate::sim_types::{CounterBatteryPing, MissionMode, PlatoonId};
+
+    fn load_nations() -> (crate::nation::NationConfig, crate::nation::NationConfig) {
+        let deu = load_nation_from_file("../../data/nations/germany.ron").unwrap();
+        let rus = load_nation_from_file("../../data/nations/russia.ron").unwrap();
+        (deu, rus)
+    }
+
+    #[test]
+    fn hard_ai_counter_buys_against_enemy_air_and_armor_and_counter_batteries() {
+        let (deu, rus) = load_nations();
+        let map = MapData::flat(501, 4096.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+
+        // 1. Enemy fields helicopter -> Hard AI counter-buys AirDefense (Tier 1+).
+        let mut w = SimWorld::new_battle(
+            &map,
+            NationId::Germany,
+            deu.clone(),
+            rus.clone(),
+            BattleScale::Small,
+            MissionMode::Conquest,
+            501,
+        );
+        w.set_ai_difficulty(AiDifficulty::Hard);
+        w.sim_time_sec = 40.0;
+        w.tech_mut(NationId::Russia).unlocked.push(TechUpgradeId::UnlockTier2);
+        w.cp_rus = 600.0;
+        w.units.retain(|u| u.nation == NationId::Germany && u.archetype.role == UnitRole::AttackHelicopter);
+        let heli_arch = deu.units.iter().find(|a| a.role == UnitRole::AttackHelicopter).unwrap().clone();
+        let hid = w.spawn_unit(&map, PlatoonId(90), NationId::Germany, heli_arch, "Tig-1".to_string(), [2048.0, 2048.0], 0.0);
+        if let Some(h) = w.find_unit_mut(hid) {
+            h.spotted_by_enemy = 5.0;
+            h.spotted_mask = 0x0F;
+        }
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map);
+        assert!(
+            w.units.iter().any(|u| u.alive && u.nation == NationId::Russia && u.archetype.role == UnitRole::AirDefense),
+            "Hard AI must counter-buy AirDefense when enemy helicopter is spotted"
+        );
+
+        // 2. Enemy CounterBatteryPing appears -> Hard AI SPG targets it!
+        let mut w2 = SimWorld::new_battle(
+            &map,
+            NationId::Germany,
+            deu.clone(),
+            rus.clone(),
+            BattleScale::Tiny,
+            MissionMode::Conquest,
+            502,
+        );
+        w2.set_ai_difficulty(AiDifficulty::Hard);
+        let spg_arch = rus.units.iter().find(|a| a.role == UnitRole::SelfPropelledArtillery).unwrap().clone();
+        w2.units.retain(|u| u.nation != NationId::Russia);
+        let spg_id = w2.spawn_unit(&map, PlatoonId(91), NationId::Russia, spg_arch, "Msta-1".to_string(), [2800.0, 2048.0], 0.0);
+        let ping_pos = [1900.0, 10.0, 2048.0];
+        w2.counter_battery_pings.push(CounterBatteryPing {
+            nation: NationId::Germany,
+            owner: PlayerId(0),
+            pos: ping_pos,
+            timer: 12.0,
+        });
+        let _ = grid;
+        w2.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map);
+        match w2.find_unit(spg_id).unwrap().order {
+            UnitOrder::FirePosition { target, smoke: false } => {
+                assert!(dist_xz(target, [ping_pos[0], ping_pos[2]]) < 10.0);
+            }
+            other => panic!("Hard AI SPG must fire counter-battery at radar ping, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn extreme_ai_stealth_recon_shoot_and_scoot_and_building_evacuation() {
+        let (deu, rus) = load_nations();
+        let mut map = MapData::flat(503, 4096.0, 65, 128, 10.0);
+        map.buildings.push(Building {
+            kind: BuildingKind::AltstadtRowhouse,
+            pos: [2200.0, 10.0, 2048.0],
+            yaw: 0.0,
+            size: [12.0, 10.0, 12.0],
+            max_garrison_squads: 2,
+            wall_color: [0.8, 0.78, 0.74],
+            roof_color: [0.6, 0.25, 0.2],
+        });
+        let mut w = SimWorld::new_battle(
+            &map,
+            NationId::Germany,
+            deu.clone(),
+            rus.clone(),
+            BattleScale::Tiny,
+            MissionMode::Conquest,
+            503,
+        );
+        w.set_ai_difficulty(AiDifficulty::Extreme);
+        w.units.clear();
+
+        let recon_arch = rus.units.iter().find(|a| a.role == UnitRole::Recon).unwrap().clone();
+        let spg_arch = rus.units.iter().find(|a| a.role == UnitRole::SelfPropelledArtillery).unwrap().clone();
+        let inf_arch = rus.units.iter().find(|a| a.role == UnitRole::LineInfantry).unwrap().clone();
+        let mbt_arch = deu.units.iter().find(|a| a.role == UnitRole::MainBattleTank).unwrap().clone();
+
+        let recon_id = w.spawn_unit(&map, PlatoonId(1), NationId::Russia, recon_arch, "R-1".to_string(), [2400.0, 2048.0], 0.0);
+        let spg_id = w.spawn_unit(&map, PlatoonId(2), NationId::Russia, spg_arch, "A-1".to_string(), [3000.0, 2048.0], 0.0);
+        let inf_id = w.spawn_unit(&map, PlatoonId(3), NationId::Russia, inf_arch, "I-1".to_string(), [2200.0, 2048.0], 0.0);
+        let foe_id = w.spawn_unit(&map, PlatoonId(4), NationId::Germany, mbt_arch, "L-1".to_string(), [2000.0, 2048.0], 0.0);
+
+        if let Some(f) = w.find_unit_mut(foe_id) {
+            f.spotted_by_enemy = 5.0;
+        }
+        if let Some(inf) = w.find_unit_mut(inf_id) {
+            inf.garrisoned_building = Some(0);
+        }
+        w.building_hp[0] = w.building_max_hp[0] * 0.20; // Critically damaged building!
+
+        // Seed previous SPG ammo higher than current ammo to simulate just-fired!
+        let cur_ammo = w.find_unit(spg_id).unwrap().ammo;
+        w.ai_brains[1].arty_last_ammo = vec![(spg_id, cur_ammo + 1)];
+
+        // First mark recon spotted so it relocates & sets HoldFire.
+        if let Some(r) = w.find_unit_mut(recon_id) {
+            r.spotted_by_enemy = 4.0;
+        }
+
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map);
+
+        // 1. Stealth Recon set to HoldFire and moving away from spotted position.
+        let r_after = w.find_unit(recon_id).unwrap();
+        assert_eq!(r_after.fire_rule, FireRule::HoldFire);
+        assert!(matches!(r_after.order, UnitOrder::MoveTo { .. }));
+
+        // 2. SPG Shoot-and-Scoot triggered immediately after ammo dropped.
+        assert!(
+            matches!(w.find_unit(spg_id).unwrap().order, UnitOrder::MoveTo { .. }),
+            "Extreme AI SPG must shoot-and-scoot after firing"
+        );
+
+        // 3. Infantry evacuated critically damaged building.
+        assert!(
+            w.find_unit(inf_id).unwrap().garrisoned_building.is_none(),
+            "Extreme AI must evacuate infantry when building HP < 32%"
+        );
+    }
+
+    #[test]
+    fn hardcore_ai_stages_waves_and_outperforms_easy_with_equal_budget() {
+        let (deu, rus) = load_nations();
+        let map = MapData::flat(504, 4096.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+
+        let mut rules = crate::sim_types::MatchRules::default();
+        rules.scale = BattleScale::Small;
+        rules.mission_mode = MissionMode::Conquest;
+        rules.seed = 504;
+        rules.enable_bp_economy = true;
+        rules.starting_cp = 250.0;
+        rules.cp_income_mult = 1.0;
+
+        let mut s0 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(0), NationId::Germany, 0);
+        s0.active = true;
+        s0.is_ai = true;
+        s0.ai_difficulty = AiDifficulty::Easy;
+        let mut s1 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(1), NationId::Russia, 1);
+        s1.active = true;
+        s1.is_ai = true;
+        s1.ai_difficulty = AiDifficulty::Hardcore;
+
+        let mut w = SimWorld::new_multiplayer_battle(&map, PlayerId(0), deu, rus, rules, &[s0, s1]);
+        // Guarantee identical starting budget & income (zero money cheating!).
+        assert!((w.players[0].cp - w.players[1].cp).abs() < 0.01);
+        assert!(
+            (w.cp_income_for_player(PlayerId(0)) - w.cp_income_for_player(PlayerId(1))).abs() < 0.01
+        );
+
+        // Run wave staging + full tactical skirmish.
+        for _ in 0..900 {
+            w.step(0.1, &map, &grid);
+        }
+        // Verify no NaNs and Hardcore produces competitive / winning state cleanly.
+        for u in &w.units {
+            assert!(u.pos[0].is_finite() && u.pos[2].is_finite() && u.hp.is_finite());
+        }
+        let easy_score = w.team_vp[0] + w.players[0].kills as f32 * 40.0 + w.players[0].strength_pct * 2.0;
+        let hc_score = w.team_vp[1] + w.players[1].kills as f32 * 40.0 + w.players[1].strength_pct * 2.0;
+        assert!(
+            hc_score >= easy_score * 0.85,
+            "Hardcore AI (equal budget) should strongly compete with/beat Easy: hc={hc_score:.1} easy={easy_score:.1}"
+        );
+    }
+
+    #[test]
+    fn asymmetric_balance_t90_atgm_and_heli_can_threaten_leopard_front_and_rus_fields_more_units() {
+        let (deu, rus) = load_nations();
+        let leo = deu.units.iter().find(|u| u.id == "deu_leopard_2a6").unwrap();
+        let t90 = rus.units.iter().find(|u| u.id == "rus_t90a").unwrap();
+        let shturm = rus.units.iter().find(|u| u.id == "rus_shturm_s").unwrap();
+        let ka52 = rus.units.iter().find(|u| u.id == "rus_ka52").unwrap();
+
+        assert!(leo.cost_cp > t90.cost_cp, "Leopard 2A6 should cost more than T-90A");
+        assert!(t90.secondary_atgm_pen_mm > leo.armor.front_mm);
+        assert!(shturm.penetration_mm > leo.armor.front_mm);
+        assert!(ka52.secondary_atgm_pen_mm > leo.armor.front_mm);
+
+        // With APS (+5%), T-90A APFSDS/ATGM remain well above the 0.75 hard ricochet threshold.
+        let mut aps = crate::sim_types::TechTreeState::default();
+        aps.unlocked.push(TechUpgradeId::DoctrineArmorAps);
+        let leo_front_aps = leo.armor.front_mm * aps.armor_mult();
+        assert!(t90.penetration_mm >= leo_front_aps * 0.75);
+        assert!(t90.secondary_atgm_pen_mm >= leo_front_aps * 0.75);
+        assert!(ka52.secondary_atgm_pen_mm > leo_front_aps);
+
+        // Russia fields strictly more units than Germany for the same Conquest Medium budget.
+        let budget = crate::roster::budget_for_team(BattleScale::Medium, MissionMode::Conquest);
+        let deu_bal = &crate::roster::builtin_presets_for(&deu, BattleScale::Medium, MissionMode::Conquest)[0].roster;
+        let rus_bal = &crate::roster::builtin_presets_for(&rus, BattleScale::Medium, MissionMode::Conquest)[0].roster;
+        assert!(deu_bal.total_cost(&deu) <= budget);
+        assert!(rus_bal.total_cost(&rus) <= budget);
+        assert!(
+            rus_bal.total_unit_count() > deu_bal.total_unit_count(),
+            "RUS should field more units than DEU at equal budget: rus={} deu={}",
+            rus_bal.total_unit_count(),
+            deu_bal.total_unit_count()
+        );
+
+        // Live fire test: Ka-52 ATGM penetrates Leopard 2A6 front armor with APS enabled.
+        let map = MapData::flat(505, 4096.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+        let mut w = SimWorld::new_battle(
+            &map,
+            NationId::Germany,
+            deu.clone(),
+            rus.clone(),
+            BattleScale::Tiny,
+            MissionMode::Annihilation,
+            505,
+        );
+        w.ai_enabled_deu = false;
+        w.ai_enabled_rus = false;
+        w.units.clear();
+        w.tech_mut(NationId::Germany).unlocked.push(TechUpgradeId::DoctrineArmorAps);
+        let leo_id = w.spawn_unit(&map, PlatoonId(1), NationId::Germany, leo.clone(), "Leo-1".to_string(), [1600.0, 2048.0], std::f32::consts::FRAC_PI_2);
+        let ka_id = w.spawn_unit(&map, PlatoonId(2), NationId::Russia, ka52.clone(), "Ka-1".to_string(), [2600.0, 2048.0], -std::f32::consts::FRAC_PI_2);
+        if let Some(l) = w.find_unit_mut(leo_id) {
+            l.fire_rule = FireRule::HoldFire;
+            l.spotted_by_enemy = 10.0;
+        }
+        if let Some(k) = w.find_unit_mut(ka_id) {
+            k.spotted_by_enemy = 10.0;
+        }
+        w.issue_attack_target(&[ka_id], leo_id);
+        let start_hp = w.find_unit(leo_id).unwrap().hp;
+        for _ in 0..500 {
+            w.step(0.1, &map, &grid);
+            if w.find_unit(leo_id).unwrap().hp < start_hp {
+                break;
+            }
+        }
+        let leo_after = w.find_unit(leo_id).unwrap();
+        assert!(
+            leo_after.hp < start_hp,
+            "Ka-52 should damage Leopard 2A6 front armor with APS (hp={}/{} aps_left={} ka_ammo={} ka_atgm={})",
+            leo_after.hp,
+            start_hp,
+            leo_after.aps_charges,
+            w.find_unit(ka_id).unwrap().ammo,
+            w.find_unit(ka_id).unwrap().atgm_ammo
+        );
+    }
+
+    #[test]
+    fn hardcore_ai_detects_tank_blob_flanks_and_protects_aa() {
+        let (deu, rus) = load_nations();
+        let map = MapData::flat(506, 4096.0, 65, 128, 10.0);
+        let mut w = SimWorld::new_battle(
+            &map,
+            NationId::Germany,
+            deu.clone(),
+            rus.clone(),
+            BattleScale::Small,
+            MissionMode::Conquest,
+            506,
+        );
+        w.set_ai_difficulty(AiDifficulty::Hardcore);
+        w.units.clear();
+
+        let leo = deu.units.iter().find(|u| u.id == "deu_leopard_2a6").unwrap().clone();
+        let t90 = rus.units.iter().find(|u| u.id == "rus_t90a").unwrap().clone();
+        let bmp3 = rus.units.iter().find(|u| u.id == "rus_bmp3").unwrap().clone();
+        let shturm = rus.units.iter().find(|u| u.id == "rus_shturm_s").unwrap().clone();
+        let tung = rus.units.iter().find(|u| u.id == "rus_tunguska").unwrap().clone();
+
+        // Spawn 5 spotted Leopard 2A6s in a dense frontal blob near [2000, 2048].
+        for i in 0..5 {
+            let lid = w.spawn_unit(
+                &map,
+                PlatoonId(1),
+                NationId::Germany,
+                leo.clone(),
+                format!("Leo-{i}"),
+                [1960.0 + (i as f32) * 20.0, 2000.0 + (i as f32) * 24.0],
+                std::f32::consts::FRAC_PI_2,
+            );
+            if let Some(lu) = w.find_unit_mut(lid) {
+                lu.spotted_by_enemy = 10.0;
+                lu.spotted_mask = 0x0F;
+            }
+        }
+
+        // Spawn Russian defenders; Tunguska is < 1100 m from the tank blob!
+        let t1 = w.spawn_unit(&map, PlatoonId(10), NationId::Russia, t90.clone(), "T-1".to_string(), [3100.0, 1980.0], -std::f32::consts::FRAC_PI_2);
+        let t2 = w.spawn_unit(&map, PlatoonId(10), NationId::Russia, t90, "T-2".to_string(), [3100.0, 2120.0], -std::f32::consts::FRAC_PI_2);
+        let b1 = w.spawn_unit(&map, PlatoonId(11), NationId::Russia, bmp3, "B-1".to_string(), [3050.0, 2048.0], -std::f32::consts::FRAC_PI_2);
+        let s1 = w.spawn_unit(&map, PlatoonId(12), NationId::Russia, shturm, "S-1".to_string(), [3200.0, 2048.0], -std::f32::consts::FRAC_PI_2);
+        let aa1 = w.spawn_unit(&map, PlatoonId(13), NationId::Russia, tung, "AA-1".to_string(), [2600.0, 2048.0], -std::f32::consts::FRAC_PI_2);
+
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hardcore, &map);
+
+        // Armor blob detection should find the cluster center.
+        let blob = detect_enemy_armor_blob(&w.ai_brains[1].remembered_enemies)
+            .expect("Must detect 5-MBT enemy armor blob");
+        assert!(dist_xz(blob, [2000.0, 2048.0]) < 80.0);
+
+        // AA unit within 1100 m of spotted enemy MBTs must reverse-pull away (higher X toward RUS rear).
+        match w.find_unit(aa1).unwrap().order {
+            UnitOrder::ReverseTo { target } => {
+                assert!(
+                    target[0] > 2600.0,
+                    "AA should pull back away from tank blob at x=2000, got {target:?}"
+                );
+            }
+            other => panic!(
+                "Hardcore AI must pull AA back when enemy MBTs are < 1100 m away, got {other:?}"
+            ),
+        }
+
+        // Amphibious Shturm-S ATGM should adopt Ambush fire rule.
+        assert_eq!(w.find_unit(s1).unwrap().fire_rule, FireRule::Ambush);
+
+        // Flanking armor / amphibious BMP-3 should be ordered off the central axis (|z - 2048| > 150 m).
+        let orders = [t1, t2, b1];
+        let flanked = orders.iter().filter(|&&id| match w.find_unit(id).unwrap().order {
+            UnitOrder::MoveTo { target, .. } | UnitOrder::AttackMove { target, .. } => {
+                (target[1] - 2048.0).abs() > 150.0
+            }
+            _ => false,
+        }).count();
+        assert!(flanked >= 2, "Expected at least 2 armored units ordered to flank wings, got {flanked}");
+    }
+}

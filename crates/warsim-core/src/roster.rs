@@ -323,6 +323,20 @@ pub fn builtin_presets_for(
         TechUpgradeId::DoctrineFieldEngineers,
     ];
     bal.trim_to_budget(cfg, budget);
+    top_up_to_budget(
+        &mut bal,
+        cfg,
+        budget,
+        &[
+            UnitRole::MainBattleTank,
+            UnitRole::InfantryFightingVehicle,
+            UnitRole::AtgmTeam,
+            UnitRole::LineInfantry,
+            UnitRole::AirDefense,
+            UnitRole::SelfPropelledArtillery,
+            UnitRole::Recon,
+        ],
+    );
 
     // 2. Panzerkeil
     let mut armor = TeamRoster::empty(cfg.id);
@@ -394,6 +408,19 @@ pub fn builtin_presets_for(
         TechUpgradeId::DoctrineFieldEngineers,
     ];
     armor.trim_to_budget(cfg, budget);
+    top_up_to_budget(
+        &mut armor,
+        cfg,
+        budget,
+        &[
+            UnitRole::MainBattleTank,
+            UnitRole::InfantryFightingVehicle,
+            UnitRole::AirDefense,
+            UnitRole::AtgmTeam,
+            UnitRole::LineInfantry,
+            UnitRole::Logistics,
+        ],
+    );
 
     // 3. Jäger & Hinterhalt
     let mut ambush = TeamRoster::empty(cfg.id);
@@ -470,6 +497,19 @@ pub fn builtin_presets_for(
         TechUpgradeId::DoctrineReconDrone,
     ];
     ambush.trim_to_budget(cfg, budget);
+    top_up_to_budget(
+        &mut ambush,
+        cfg,
+        budget,
+        &[
+            UnitRole::AtgmTeam,
+            UnitRole::LineInfantry,
+            UnitRole::InfantryFightingVehicle,
+            UnitRole::MainBattleTank,
+            UnitRole::SelfPropelledArtillery,
+            UnitRole::Recon,
+        ],
+    );
 
     // 4. Luftsturm & Feuer
     let mut air = TeamRoster::empty(cfg.id);
@@ -542,6 +582,19 @@ pub fn builtin_presets_for(
         TechUpgradeId::DoctrineReconDrone,
     ];
     air.trim_to_budget(cfg, budget);
+    top_up_to_budget(
+        &mut air,
+        cfg,
+        budget,
+        &[
+            UnitRole::AttackHelicopter,
+            UnitRole::MainBattleTank,
+            UnitRole::AirDefense,
+            UnitRole::SelfPropelledArtillery,
+            UnitRole::InfantryFightingVehicle,
+            UnitRole::AtgmTeam,
+        ],
+    );
 
     vec![
         TeamPreset {
@@ -573,6 +626,31 @@ pub fn builtin_presets_for(
 
 fn bal_bonus_cas(roster: &mut TeamRoster, n: u8) {
     roster.airstrike_sorties = roster.airstrike_sorties.saturating_add(n).min(MAX_AIRSTRIKE_SORTIES);
+}
+
+fn top_up_to_budget(
+    roster: &mut TeamRoster,
+    cfg: &NationConfig,
+    budget: u32,
+    priorities: &[UnitRole],
+) {
+    let mut progress = true;
+    while progress {
+        progress = false;
+        for &role in priorities {
+            let remaining = budget.saturating_sub(roster.total_cost(cfg));
+            let Some(arch) = cfg.units.iter().find(|u| u.role == role) else {
+                continue;
+            };
+            if arch.cost_cp <= remaining {
+                let cur = roster.count_of(&arch.id);
+                if cur < max_count_for_role(role) {
+                    roster.set_count(&arch.id, cur + 1);
+                    progress = true;
+                }
+            }
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]

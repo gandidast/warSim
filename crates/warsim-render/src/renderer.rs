@@ -26,8 +26,8 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::HashMap;
 use warsim_core::{
-    Biome, Bridge, BuildingKind, ExplosionKind, LosField, MapData, NationId, ProjectileKind,
-    PropKind, SimWorld, TerrainKind, TreeKind, UnitId, is_on_any_bridge_deck,
+    Biome, Bridge, BuildingKind, ExplosionKind, LosField, MapData, NationId, PlayerId,
+    ProjectileKind, PropKind, SimWorld, TerrainKind, TreeKind, UnitId, is_on_any_bridge_deck,
     sample_walkable_normal, sample_walkable_normal_with_temp, sample_walkable_y,
     sample_walkable_y_with_temp,
 };
@@ -2201,7 +2201,7 @@ impl WorldRenderer {
 
     /// Uploads current simulation state (units, turrets, squads, tracers, explosions, smoke, rings,
     /// minefields, recon drones, damaged building ruins, targeting reticle, and rain/snow weather).
-    /// Pass `viewer_nation = Some(player)` for Fog of War, or `None` to draw everything.
+    /// Pass `viewer_player = Some(player)` for Fog of War, or `None` to draw everything.
     /// Pass `hidden_unit = Some(uid)` in First-Person POV so the controlled unit never blocks its own camera!
     #[allow(clippy::too_many_arguments)]
     pub fn sync_sim(
@@ -2211,7 +2211,7 @@ impl WorldRenderer {
         sim: &SimWorld,
         map: &MapData,
         selected_units: &[UnitId],
-        viewer_nation: Option<NationId>,
+        viewer_player: Option<PlayerId>,
         hidden_unit: Option<UnitId>,
         camera_eye: Option<Vec3>,
         target_ring: Option<([f32; 2], f32, [f32; 4])>,
@@ -2230,8 +2230,8 @@ impl WorldRenderer {
             if unit.is_embarked() || hidden_unit == Some(unit.id) {
                 continue;
             }
-            if let Some(viewer) = viewer_nation
-                && !unit.is_visible_to(viewer, sim.player_nation)
+            if let Some(viewer) = viewer_player
+                && !sim.is_unit_visible_to(unit, viewer)
             {
                 continue;
             }
@@ -2304,7 +2304,7 @@ impl WorldRenderer {
                         unit.pos[2],
                     ) + 0.35;
                     let rm = aligned_basis(Vec3::new(unit.pos[0], gy, unit.pos[2]), up, 0.0, Vec3::splat(5.8));
-                    let ac = badge.accent_color;
+                    let ac = sim.player_accent_color(unit.owner);
                     self.vfx_ring_alpha.instances.push(make_vfx_raw(rm, [ac[0], ac[1], ac[2], 0.85]));
                 }
                 continue;
@@ -2490,7 +2490,7 @@ impl WorldRenderer {
             if selected {
                 let ring_r = if kind.is_helicopter() { 9.5 } else { 7.2 };
                 let rm = aligned_basis(Vec3::new(unit.pos[0], gy + 0.35, unit.pos[2]), up, 0.0, Vec3::splat(ring_r));
-                let ac = badge.accent_color;
+                let ac = sim.player_accent_color(unit.owner);
                 self.vfx_ring_alpha.instances.push(make_vfx_raw(rm, [ac[0], ac[1], ac[2], 0.88]));
             }
 
@@ -2520,6 +2520,9 @@ impl WorldRenderer {
             for (i, zone) in sim.zones.iter().enumerate() {
                 let color = if zone.contested {
                     [1.0, 0.58, 0.10, 0.72]
+                } else if let Some(op) = zone.owner_player {
+                    let ac = sim.player_accent_color(op);
+                    [ac[0], ac[1], ac[2], 0.68]
                 } else {
                     match zone.owner {
                         Some(NationId::Germany) => [0.95, 0.78, 0.16, 0.68],
@@ -2659,16 +2662,19 @@ impl WorldRenderer {
 
         // 6. Visible Minefields (terrain-aligned warning ring + metallic mine discs).
         for mf in &sim.minefields {
-            if let Some(viewer) = viewer_nation
-                && mf.nation != viewer
-                && !mf.spotted_by_enemy
-            {
-                continue;
+            if let Some(viewer) = viewer_player {
+                let is_enemy_mf = sim.are_enemies(viewer, mf.owner);
+                let team_bit = 1u8 << (sim.player_team(viewer) & 7);
+                let spotted = (mf.spotted_mask & team_bit) != 0
+                    || (!sim.is_multiplayer && mf.spotted_by_enemy);
+                if is_enemy_mf && !spotted {
+                    continue;
+                }
             }
             let gy = sample_walkable_y(map, mf.center[0], mf.center[1]);
             let up = Vec3::from_array(sample_walkable_normal(map, mf.center[0], mf.center[1]))
                 .normalize_or(Vec3::Y);
-            let is_enemy = viewer_nation.is_some_and(|v| mf.nation != v);
+            let is_enemy = viewer_player.is_some_and(|v| sim.are_enemies(v, mf.owner));
             let col = if is_enemy {
                 [0.96, 0.22, 0.18, 0.65]
             } else {
