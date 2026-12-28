@@ -703,13 +703,15 @@ pub fn save_custom_presets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::nation::load_nation_from_file;
+    use crate::nation::NationCatalog;
 
     #[test]
     fn team_roster_presets_budget_and_roundtrip_persistence() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
-        let deu = load_nation_from_file(base.join("germany.ron")).expect("germany.ron");
-        let rus = load_nation_from_file(base.join("russia.ron")).expect("russia.ron");
+        let nations = NationCatalog::load_from_dir(&base).expect("load 5 nations");
+        let deu = nations.get(NationId::Germany);
+        let rus = nations.get(NationId::Russia);
+        let gbr = nations.get(NationId::Britain);
 
         for &mode in MissionMode::all() {
             assert!(budget_for_team(BattleScale::Tiny, mode) < budget_for_team(BattleScale::Small, mode));
@@ -718,7 +720,7 @@ mod tests {
             assert!(budget_for_team(BattleScale::Large, mode) < budget_for_team(BattleScale::Huge, mode));
         }
 
-        for cfg in [&deu, &rus] {
+        for cfg in nations.all() {
             for &scale in BattleScale::all() {
                 for &mode in MissionMode::all() {
                     let budget = budget_for_team(scale, mode);
@@ -746,9 +748,19 @@ mod tests {
             }
         }
 
+        // Asymmetric quantity-vs-quality invariant: RUS fields more total units than GBR at equal budget.
+        let rus_bal = &builtin_presets_for(rus, BattleScale::Medium, MissionMode::Conquest)[0];
+        let gbr_bal = &builtin_presets_for(gbr, BattleScale::Medium, MissionMode::Conquest)[0];
+        let rus_count: usize = rus_bal.roster.entries.iter().map(|e| e.count as usize).sum();
+        let gbr_count: usize = gbr_bal.roster.entries.iter().map(|e| e.count as usize).sum();
+        assert!(
+            rus_count > gbr_count,
+            "Expected RUS ({rus_count}) to field more units than GBR ({gbr_count}) at equal Medium Conquest budget"
+        );
+
         // Roundtrip persistence in temp directory.
         let tmp_path = std::env::temp_dir().join("warsim_test_custom_presets.ron");
-        let mut custom = builtin_presets_for(&deu, BattleScale::Medium, MissionMode::Assault)[0].clone();
+        let mut custom = builtin_presets_for(deu, BattleScale::Medium, MissionMode::Assault)[0].clone();
         custom.name = "Mein Sturmverband".to_string();
         custom.builtin = false;
         custom.roster.airstrike_sorties = 2;

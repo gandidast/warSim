@@ -1,4 +1,4 @@
-use crate::menu_ui::draw_country_flag;
+use crate::menu_ui::draw_country_flag_styled;
 use egui::{
     Align, Align2, Color32, Context, CornerRadius, FontId, Frame, Id, Layout, Margin, Order,
     RichText, ScrollArea, Sense, Shadow, Stroke, vec2,
@@ -7,7 +7,8 @@ use std::collections::BTreeSet;
 use std::net::UdpSocket;
 use warsim_core::{
     AiDifficulty, BattleScale, Biome, MapSizePreset, MapType, MatchRules, MissionMode,
-    NationConfig, NationId, PlayerId, PlayerSlotConfig, TeamPreset, TeamRoster, WeatherPreference,
+    MAX_PLAYERS, NationCatalog, NationConfig, NationId, PlayerId, PlayerSlotConfig, TeamPreset,
+    TeamRoster, WeatherPreference,
     budget_for_team, builtin_presets_for, max_count_for_role, player_color,
 };
 use warsim_net::{DEFAULT_GAME_PORT, DiscoveredLobby, LAN_DISCOVERY_PORT, LobbyState};
@@ -103,8 +104,11 @@ pub enum QuickMpSetup {
     Vs1v1,
     Ffa3,
     Team2v1,
+    Team3v1,
     Team2v2,
+    Team3v3,
     Ffa4,
+    Ffa6,
 }
 
 #[derive(Clone, Debug)]
@@ -115,6 +119,7 @@ pub struct MpUiState {
     pub direct_ip_str: String,
     pub chat_input: String,
     pub error_banner: Option<String>,
+    pub connecting_to: Option<String>,
     pub local_ip_hint: String,
     pub lobby_team_builder_open: bool,
     pub roster_edit_slot: Option<PlayerId>,
@@ -129,6 +134,7 @@ impl Default for MpUiState {
             direct_ip_str: format!("127.0.0.1:{DEFAULT_GAME_PORT}"),
             chat_input: String::new(),
             error_banner: None,
+            connecting_to: None,
             local_ip_hint: detect_local_lan_ip(),
             lobby_team_builder_open: false,
             roster_edit_slot: None,
@@ -148,6 +154,7 @@ pub enum MpAction {
         addr: String,
         player_name: String,
     },
+    CancelConnect,
     LeaveLobby,
     UpdateRules(MatchRules),
     UpdateLocalSlot {
@@ -173,11 +180,8 @@ pub enum MpAction {
     StartMatch,
 }
 
-fn nation_cfg<'a>(n: NationId, deu: &'a NationConfig, rus: &'a NationConfig) -> &'a NationConfig {
-    match n {
-        NationId::Germany => deu,
-        NationId::Russia => rus,
-    }
+fn nation_cfg<'a>(n: NationId, nations: &'a NationCatalog) -> &'a NationConfig {
+    nations.get(n)
 }
 
 fn lighting_label_de(idx: u8) -> &'static str {
@@ -295,6 +299,30 @@ pub fn build_mp_browser(
                 });
 
                 ui.add_space(6.0);
+                if let Some(addr) = ui_state.connecting_to.clone() {
+                    Frame::new()
+                        .fill(BRASS_FILL)
+                        .stroke(Stroke::new(1.0, BRASS))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Verbinde mit {addr}…"))
+                                        .font(FontId::proportional(10.8))
+                                        .strong()
+                                        .color(BRASS_BRIGHT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Abbrechen").clicked() {
+                                        actions.push(MpAction::CancelConnect);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
+
                 if let Some(err) = ui_state.error_banner.clone() {
                     Frame::new()
                         .fill(rgba(140, 32, 32, 120))
@@ -366,7 +394,8 @@ pub fn build_mp_browser(
                                     for item in discovered {
                                         let b = &item.beacon;
                                         let is_full = b.player_count >= b.max_players;
-                                        let joinable = !b.in_game && !is_full;
+                                        let is_connecting = ui_state.connecting_to.is_some();
+                                        let joinable = !b.in_game && !is_full && !is_connecting;
                                         Frame::new()
                                             .fill(CARD_BG)
                                             .stroke(Stroke::new(0.9, BORDER_SUBTLE))
@@ -572,7 +601,10 @@ pub fn build_mp_browser(
                             .min_size(vec2((half_w - 28.0).max(160.0), 30.0))
                             .fill(CARD_BG_ACTIVE)
                             .stroke(Stroke::new(1.0, BORDER_STRONG));
-                            if ui.add(c_btn).clicked() {
+                            if ui
+                                .add_enabled(ui_state.connecting_to.is_none(), c_btn)
+                                .clicked()
+                            {
                                 actions.push(MpAction::JoinLobby {
                                     addr: ui_state.direct_ip_str.trim().to_string(),
                                     player_name: ui_state.player_name.trim().to_string(),
@@ -610,8 +642,7 @@ pub fn build_mp_lobby(
     is_host: bool,
     host_port: Option<u16>,
     ping_ms: Option<u32>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     custom_presets: &[TeamPreset],
 ) -> Vec<MpAction> {
     let mut actions = Vec::new();
@@ -678,13 +709,16 @@ pub fn build_mp_lobby(
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             ui.spacing_mut().item_spacing.x = 4.0;
                             for (lbl, kind) in [
+                                ("6er FFA", QuickMpSetup::Ffa6),
+                                ("3v3", QuickMpSetup::Team3v3),
+                                ("3v1", QuickMpSetup::Team3v1),
                                 ("4er FFA", QuickMpSetup::Ffa4),
                                 ("2v2", QuickMpSetup::Team2v2),
                                 ("2v1", QuickMpSetup::Team2v1),
-                                ("1v1v1 FFA", QuickMpSetup::Ffa3),
+                                ("1v1v1", QuickMpSetup::Ffa3),
                                 ("1v1", QuickMpSetup::Vs1v1),
                             ] {
-                                if pill_btn(ui, lbl, false, 52.0, 22.0) {
+                                if pill_btn(ui, lbl, false, 48.0, 22.0) {
                                     actions.push(MpAction::ApplyQuickSetup(kind));
                                 }
                             }
@@ -696,6 +730,30 @@ pub fn build_mp_lobby(
                         });
                     }
                 });
+
+                if let Some(addr) = ui_state.connecting_to.clone() {
+                    Frame::new()
+                        .fill(BRASS_FILL)
+                        .stroke(Stroke::new(1.0, BRASS))
+                        .corner_radius(CornerRadius::same(4))
+                        .inner_margin(Margin::symmetric(10, 5))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(format!("Verbinde mit {addr}…"))
+                                        .font(FontId::proportional(10.8))
+                                        .strong()
+                                        .color(BRASS_BRIGHT),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui.small_button("Abbrechen").clicked() {
+                                        actions.push(MpAction::CancelConnect);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(6.0);
+                }
 
                 if let Some(err) = ui_state.error_banner.clone() {
                     ui.add_space(4.0);
@@ -711,17 +769,23 @@ pub fn build_mp_lobby(
                 ui.horizontal_top(|ui| {
                     ui.spacing_mut().item_spacing.x = 14.0;
 
-                    // LEFT COLUMN: 4 player slots
+                    // LEFT COLUMN: up to 6 player slots inside scroll area
                     ui.vertical(|ui| {
                         ui.set_width(left_w);
                         ui.label(
-                            RichText::new("SPIELER-SLOTS (1–4)")
+                            RichText::new("SPIELER-SLOTS (1–6)")
                                 .font(FontId::proportional(10.4))
                                 .strong()
                                 .color(BRASS_BRIGHT),
                         );
                         ui.add_space(4.0);
 
+                        let slots_max_h = (screen.height() - 180.0).clamp(240.0, 520.0);
+                        ScrollArea::vertical()
+                            .id_salt("mp_lobby_slots_scroll")
+                            .max_height(slots_max_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
                         for slot in &lobby.slots {
                             let is_local = slot.id == local_slot;
                             let slot_is_host = slot.id == lobby.host_slot;
@@ -757,16 +821,15 @@ pub fn build_mp_lobby(
                                                         .color(pcol),
                                                 );
                                                 if slot.active {
-                                                    let cfg =
-                                                        nation_cfg(slot.nation, deu_cfg, rus_cfg);
+                                                    let cfg = nation_cfg(slot.nation, nations);
                                                     let (fr, _) = ui.allocate_exact_size(
                                                         vec2(18.0, 11.0),
                                                         Sense::hover(),
                                                     );
-                                                    draw_country_flag(
+                                                    draw_country_flag_styled(
                                                         ui.painter(),
                                                         fr,
-                                                        cfg.badge.flag_colors,
+                                                        &cfg.badge,
                                                     );
                                                     ui.label(
                                                         RichText::new(&slot.name)
@@ -838,13 +901,8 @@ pub fn build_mp_lobby(
                                                                 .small_button("+ KI hinzufügen")
                                                                 .clicked()
                                                         {
-                                                            let nat = if slot.id.0 % 2 == 0 {
-                                                                NationId::Germany
-                                                            } else {
-                                                                NationId::Russia
-                                                            };
-                                                            let cfg =
-                                                                nation_cfg(nat, deu_cfg, rus_cfg);
+                                                            let nat = NationId::all()[slot.id.0 as usize % NationId::COUNT];
+                                                            let cfg = nation_cfg(nat, nations);
                                                             let preset = builtin_presets_for(
                                                                 cfg,
                                                                 lobby.rules.scale,
@@ -879,31 +937,22 @@ pub fn build_mp_lobby(
                                                 let can_edit = is_local || (is_host && slot.is_ai);
                                                 ui.horizontal_wrapped(|ui| {
                                                     ui.spacing_mut().item_spacing.x = 3.0;
-                                                    let cur_cfg =
-                                                        nation_cfg(slot.nation, deu_cfg, rus_cfg);
-                                                    // Nation buttons
-                                                    for (nat, lbl) in [
-                                                        (NationId::Germany, "DEU"),
-                                                        (NationId::Russia, "RUS"),
-                                                    ] {
+                                                    let cur_cfg = nation_cfg(slot.nation, nations);
+                                                    // Nation buttons (all 5 nations)
+                                                    for &nat in NationId::all() {
+                                                        let lbl = nat.short_code();
                                                         let act = slot.nation == nat;
                                                         let clicked = can_edit
-                                                            && pill_btn(ui, lbl, act, 36.0, 20.0);
-                                                        if !can_edit {
+                                                            && pill_btn(ui, lbl, act, 34.0, 20.0);
+                                                        if !can_edit && act {
                                                             ui.label(
-                                                                RichText::new(if act {
-                                                                    lbl
-                                                                } else {
-                                                                    ""
-                                                                })
-                                                                .font(FontId::monospace(9.4))
-                                                                .color(TEXT_SECONDARY),
+                                                                RichText::new(lbl)
+                                                                    .font(FontId::monospace(9.4))
+                                                                    .color(TEXT_SECONDARY),
                                                             );
                                                         }
                                                         if clicked && !act {
-                                                            let ncfg = nation_cfg(
-                                                                nat, deu_cfg, rus_cfg,
-                                                            );
+                                                            let ncfg = nation_cfg(nat, nations);
                                                             let pr = builtin_presets_for(
                                                                 ncfg,
                                                                 lobby.rules.scale,
@@ -947,8 +996,8 @@ pub fn build_mp_lobby(
                                                     }
 
                                                     ui.separator();
-                                                    // Team buttons (T1..T4)
-                                                    for t in 0u8..4 {
+                                                    // Team buttons (T1..T6)
+                                                    for t in 0u8..(MAX_PLAYERS as u8) {
                                                         let act = slot.team == t;
                                                         let lbl = format!("T{}", t + 1);
                                                         if can_edit {
@@ -1123,6 +1172,7 @@ pub fn build_mp_lobby(
                                 });
                             ui.add_space(4.0);
                         }
+                            });
                     });
 
                     // RIGHT COLUMN: Match rules configurator (Host editable, Client read-only)
@@ -1625,7 +1675,7 @@ pub fn build_mp_lobby(
             ui_state,
             me,
             &lobby.rules,
-            nation_cfg(me.nation, deu_cfg, rus_cfg),
+            nation_cfg(me.nation, nations),
             &mut actions,
         );
     }
@@ -1751,13 +1801,14 @@ mod tests {
     };
     use egui::Pos2;
     use glam::Mat4;
-    use warsim_core::{MapData, SimWorld, load_nation_from_file};
+    use warsim_core::{MapData, SimWorld};
     use warsim_net::{LanBeacon, PROTOCOL_VERSION};
 
     #[test]
     fn headless_mp_browser_lobby_and_three_player_hud_sane() {
-        let deu = load_nation_from_file("../../data/nations/germany.ron").unwrap();
-        let rus = load_nation_from_file("../../data/nations/russia.ron").unwrap();
+        let nations = NationCatalog::load_from_dir("../../data/nations").unwrap();
+        let deu = nations.get(NationId::Germany).clone();
+        let rus = nations.get(NationId::Russia).clone();
         let ctx = Context::default();
         apply_tactical_theme(&ctx);
         let viewport = egui::Rect::from_min_size(Pos2::ZERO, vec2(1280.0, 720.0));
@@ -1783,7 +1834,7 @@ mod tests {
                 scale: BattleScale::Small,
                 enable_bp_economy: true,
                 player_count: 2,
-                max_players: 4,
+                max_players: MAX_PLAYERS as u8,
                 in_game: false,
             },
         };
@@ -1833,8 +1884,7 @@ mod tests {
                 true,
                 Some(DEFAULT_GAME_PORT),
                 None,
-                &deu,
-                &rus,
+                &nations,
                 &[],
             );
         });
@@ -1858,8 +1908,7 @@ mod tests {
             let _ = build_battle_hud(
                 ui.ctx(),
                 &hud,
-                &deu,
-                &rus,
+                &nations,
                 &[],
                 CommandMode::None,
                 1.0,
@@ -1883,7 +1932,7 @@ mod tests {
 
         input.time = Some(1.2);
         let mut out4 = ctx.run_ui(input, |ui| {
-            let _ = build_after_action(ui.ctx(), &hud, &deu, &rus);
+            let _ = build_after_action(ui.ctx(), &hud, &nations, true);
         });
         out4.textures_delta.clear();
         assert!(!out4.shapes.is_empty());

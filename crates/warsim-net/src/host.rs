@@ -1,7 +1,7 @@
 use crate::discovery::LanAdvertiser;
 use crate::protocol::{
     ClientToHost, HostToClient, LanBeacon, LobbyChatMsg, LobbyState, PROTOCOL_VERSION,
-    compress_snapshot, read_frame, write_frame,
+    compress_snapshot, read_frame_interruptible, write_frame,
 };
 use std::collections::{BTreeSet, HashMap};
 use std::io;
@@ -10,13 +10,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use warsim_core::{
     AiDifficulty, MAX_PLAYERS, MatchRules, NationId, NetWorldSnapshot, PlayerCommand, PlayerId,
     PlayerSlotConfig, TeamRoster, player_color,
 };
 
 const MAX_CHAT_HISTORY: usize = 40;
+const HOST_READ_POLL_TIMEOUT: Duration = Duration::from_millis(400);
+const HOST_WRITE_TIMEOUT: Duration = Duration::from_secs(3);
+const HOST_HELLO_TIMEOUT: Duration = Duration::from_secs(6);
+const HOST_CLIENT_IDLE_TIMEOUT: Duration = Duration::from_secs(14);
 
 #[derive(Clone, Debug)]
 pub enum HostEvent {
@@ -113,11 +117,7 @@ pub struct LanHost {
 }
 
 fn default_nation_for_slot(idx: usize) -> NationId {
-    if idx % 2 == 0 {
-        NationId::Germany
-    } else {
-        NationId::Russia
-    }
+    NationId::all()[idx % NationId::COUNT]
 }
 
 fn make_lobby_id() -> u64 {
@@ -213,6 +213,8 @@ impl LanHost {
                         Ok((stream, _addr)) => {
                             let _ = stream.set_nodelay(true);
                             let _ = stream.set_nonblocking(false);
+                            let _ = stream.set_read_timeout(Some(HOST_READ_POLL_TIMEOUT));
+                            let _ = stream.set_write_timeout(Some(HOST_WRITE_TIMEOUT));
                             let s_clone = Arc::clone(&shared_c);
                             let stop_cl = Arc::clone(&stop_c);
                             let _ = thread::Builder::new()
@@ -477,7 +479,13 @@ fn handle_client(
         Err(_) => return,
     };
 
-    let hello: ClientToHost = match read_frame(&mut reader) {
+    let mut last_activity = Instant::now();
+    let hello: ClientToHost = match read_frame_interruptible(
+        &mut reader,
+        &stop,
+        HOST_HELLO_TIMEOUT,
+        &mut last_activity,
+    ) {
         Ok(m) => m,
         Err(_) => return,
     };
@@ -571,21 +579,57 @@ fn handle_client(
         guard.broadcast_lobby();
     }
 
-    // Dedicated writer thread for this client so snapshots never block incoming reads.
+    // Dedicated writer thread coalesces stale WorldSnapshots while preserving control messages in order.
     let writer_handle = thread::Builder::new()
         .name(format!("warsim-host-w{}", assigned_slot.0))
         .spawn(move || {
-            while let Ok(msg) = rx.recv() {
-                if write_frame(&mut stream, &msg).is_err() {
+            let mut pending: Option<HostToClient> = None;
+            loop {
+                let first = match pending.take() {
+                    Some(m) => m,
+                    None => match rx.recv() {
+                        Ok(m) => m,
+                        Err(_) => break,
+                    },
+                };
+                let to_send = match first {
+                    HostToClient::WorldSnapshot { .. } => {
+                        let mut latest_snap = first;
+                        while let Ok(next) = rx.try_recv() {
+                            match next {
+                                HostToClient::WorldSnapshot { .. } => {
+                                    latest_snap = next;
+                                }
+                                other => {
+                                    pending = Some(other);
+                                    break;
+                                }
+                            }
+                        }
+                        latest_snap
+                    }
+                    other => other,
+                };
+                if write_frame(&mut stream, &to_send).is_err() {
                     break;
                 }
             }
+            let _ = stream.shutdown(Shutdown::Both);
         });
 
     let mut leave_reason = "Verbindung getrennt".to_string();
     while !stop.load(Ordering::Relaxed) {
-        let msg: ClientToHost = match read_frame(&mut reader) {
+        let msg: ClientToHost = match read_frame_interruptible(
+            &mut reader,
+            &stop,
+            HOST_CLIENT_IDLE_TIMEOUT,
+            &mut last_activity,
+        ) {
             Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::TimedOut => {
+                leave_reason = "Zeitüberschreitung (Client antwortet nicht)".to_string();
+                break;
+            }
             Err(_) => break,
         };
         match msg {

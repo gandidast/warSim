@@ -5,7 +5,7 @@ use std::f32::consts::{PI, SQRT_2};
 use crate::ai::AiBrainState;
 use crate::los::{check_los, check_los_damaged, BuildingGrid, LosResult};
 use crate::map::{Building, BuildingKind, MapData, TerrainKind};
-use crate::nation::{NationConfig, NationId, UnitArchetype, UnitRole};
+use crate::nation::{NationCatalog, NationConfig, NationId, UnitArchetype, UnitRole};
 use crate::net_types::{NetUnit, NetWorldSnapshot, PlayerCommand};
 use crate::rng::SimRng;
 use crate::roster::{TeamRoster, builtin_presets_for};
@@ -1663,18 +1663,8 @@ fn find_archetype(cfg: &NationConfig, role: UnitRole) -> UnitArchetype {
         .unwrap_or_else(|| cfg.units[0].clone())
 }
 
-pub(crate) fn enemy_of(nation: NationId) -> NationId {
-    match nation {
-        NationId::Germany => NationId::Russia,
-        NationId::Russia => NationId::Germany,
-    }
-}
-
 fn nation_code(nation: NationId) -> &'static str {
-    match nation {
-        NationId::Germany => "DEU",
-        NationId::Russia => "RUS",
-    }
+    nation.short_code()
 }
 
 fn unit_eye_pos(unit: &SimUnit, other_pos: [f32; 3], map: &MapData) -> [f32; 3] {
@@ -1732,6 +1722,8 @@ fn is_point_near_any_tree(map: &MapData, x: f32, z: f32, radius: f32) -> bool {
 #[derive(Clone, Debug)]
 pub struct SimWorld {
     pub player_nation: NationId,
+    pub side_nations: [NationId; 2],
+    pub nations: NationCatalog,
     pub deu_cfg: NationConfig,
     pub rus_cfg: NationConfig,
     pub nav: NavGrid,
@@ -1824,6 +1816,30 @@ impl SimWorld {
         ai_enabled_deu: bool,
         ai_enabled_rus: bool,
     ) -> Self {
+        let side_nations = [NationId::Germany, NationId::Russia];
+        let nations = NationCatalog::from_pair(deu_cfg, rus_cfg);
+        Self::empty_with_catalog(
+            map,
+            player_nation,
+            side_nations,
+            nations,
+            seed,
+            ai_enabled_deu,
+            ai_enabled_rus,
+        )
+    }
+
+    fn empty_with_catalog(
+        map: &MapData,
+        player_nation: NationId,
+        side_nations: [NationId; 2],
+        nations: NationCatalog,
+        seed: u64,
+        ai_enabled_deu: bool,
+        ai_enabled_rus: bool,
+    ) -> Self {
+        let deu_cfg = nations.get(NationId::Germany).clone();
+        let rus_cfg = nations.get(NationId::Russia).clone();
         let mut building_hp = Vec::with_capacity(map.buildings.len());
         let mut building_max_hp = Vec::with_capacity(map.buildings.len());
         for b in &map.buildings {
@@ -1853,7 +1869,7 @@ impl SimWorld {
                     }
                 })
         };
-        let local_player_id = if player_nation == NationId::Germany {
+        let local_player_id = if player_nation == side_nations[0] {
             PlayerId(0)
         } else {
             PlayerId(1)
@@ -1861,8 +1877,8 @@ impl SimWorld {
         let players = vec![
             SimPlayerState {
                 id: PlayerId(0),
-                name: "Deutschland".to_string(),
-                nation: NationId::Germany,
+                name: side_nations[0].label_de().to_string(),
+                nation: side_nations[0],
                 team: 0,
                 color: player_color(PlayerId(0)),
                 is_ai: ai_enabled_deu,
@@ -1883,8 +1899,8 @@ impl SimWorld {
             },
             SimPlayerState {
                 id: PlayerId(1),
-                name: "Russland".to_string(),
-                nation: NationId::Russia,
+                name: side_nations[1].label_de().to_string(),
+                nation: side_nations[1],
                 team: 1,
                 color: player_color(PlayerId(1)),
                 is_ai: ai_enabled_rus,
@@ -1906,6 +1922,8 @@ impl SimWorld {
         ];
         Self {
             player_nation,
+            side_nations,
+            nations,
             deu_cfg,
             rus_cfg,
             nav: NavGrid::build(map),
@@ -2040,13 +2058,50 @@ impl SimWorld {
         seed: u64,
         player_roster: Option<&TeamRoster>,
     ) -> Self {
-        let ai_enabled_deu = player_nation != NationId::Germany;
-        let ai_enabled_rus = player_nation != NationId::Russia;
-        let mut world = Self::empty(
+        let enemy_nation = player_nation.default_rival();
+        let nations = NationCatalog::from_pair(deu_cfg, rus_cfg);
+        Self::new_battle_full(
             map,
             player_nation,
-            deu_cfg,
-            rus_cfg,
+            enemy_nation,
+            nations,
+            scale,
+            mission_mode,
+            seed,
+            player_roster,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_battle_full(
+        map: &MapData,
+        player_nation: NationId,
+        enemy_nation: NationId,
+        nations: NationCatalog,
+        scale: BattleScale,
+        mission_mode: MissionMode,
+        seed: u64,
+        player_roster: Option<&TeamRoster>,
+    ) -> Self {
+        let enemy_nation = if enemy_nation == player_nation {
+            player_nation.default_rival()
+        } else {
+            enemy_nation
+        };
+        let side_nations = if (player_nation == NationId::Germany && enemy_nation == NationId::Russia)
+            || (player_nation == NationId::Russia && enemy_nation == NationId::Germany)
+        {
+            [NationId::Germany, NationId::Russia]
+        } else {
+            [player_nation, enemy_nation]
+        };
+        let ai_enabled_deu = side_nations[0] != player_nation;
+        let ai_enabled_rus = side_nations[1] != player_nation;
+        let mut world = Self::empty_with_catalog(
+            map,
+            player_nation,
+            side_nations,
+            nations,
             seed,
             ai_enabled_deu,
             ai_enabled_rus,
@@ -2247,8 +2302,8 @@ impl SimWorld {
             BattleScale::Huge => (10, 10, 4, 4, 3, 4, 2),
         };
 
-        let enemy_nation = enemy_of(player_nation);
-        let (p_anchor, e_anchor) = if player_nation == NationId::Germany {
+        let enemy_nation = world.enemy_nation_of(player_nation);
+        let (p_anchor, e_anchor) = if world.side_idx(player_nation) == 0 {
             (deu_anchor, rus_anchor)
         } else {
             (rus_anchor, deu_anchor)
@@ -2293,10 +2348,7 @@ impl SimWorld {
                 let e_yaw = yaw_from_dir(tc[0] - e_anchor[0], tc[1] - e_anchor[1]);
                 spawn_player_side(&mut world, p_anchor, p_yaw, true, false);
                 let ai_roster = {
-                    let enemy_cfg = match enemy_nation {
-                        NationId::Germany => &world.deu_cfg,
-                        NationId::Russia => &world.rus_cfg,
-                    };
+                    let enemy_cfg = world.nation_cfg(enemy_nation);
                     let presets = builtin_presets_for(enemy_cfg, scale, mission_mode);
                     let preset_pool = if matches!(scale, BattleScale::Tiny | BattleScale::Small) {
                         3.min(presets.len())
@@ -2324,7 +2376,7 @@ impl SimWorld {
                 world.prep_time_remaining = 90.0;
                 let def_yaw = yaw_from_dir(e_anchor[0] - tc[0], e_anchor[1] - tc[1]);
                 let atk_yaw = yaw_from_dir(tc[0] - e_anchor[0], tc[1] - e_anchor[1]);
-                let prog = if player_nation == NationId::Germany { 1.0 } else { -1.0 };
+                let prog = if world.side_idx(player_nation) == 0 { 1.0 } else { -1.0 };
                 for z in &mut world.zones {
                     z.owner = Some(player_nation);
                     z.capture_progress = prog;
@@ -2352,7 +2404,7 @@ impl SimWorld {
             MissionMode::Assault => {
                 let atk_yaw = yaw_from_dir(tc[0] - p_anchor[0], tc[1] - p_anchor[1]);
                 let def_yaw = yaw_from_dir(p_anchor[0] - tc[0], p_anchor[1] - tc[1]);
-                let prog = if enemy_nation == NationId::Germany { 1.0 } else { -1.0 };
+                let prog = if world.side_idx(enemy_nation) == 0 { 1.0 } else { -1.0 };
                 for z in &mut world.zones {
                     z.owner = Some(enemy_nation);
                     z.capture_progress = prog;
@@ -2391,16 +2443,18 @@ impl SimWorld {
         }
 
         // Snapshot initial combat HP for strength % readout and Annihilation victory condition.
+        let s0 = world.side_nations[0];
+        let s1 = world.side_nations[1];
         world.initial_hp_deu = world
             .units
             .iter()
-            .filter(|u| u.nation == NationId::Germany && !u.archetype.role.is_strike_aircraft())
+            .filter(|u| u.nation == s0 && !u.archetype.role.is_strike_aircraft())
             .map(|u| u.max_hp)
             .sum();
         world.initial_hp_rus = world
             .units
             .iter()
-            .filter(|u| u.nation == NationId::Russia && !u.archetype.role.is_strike_aircraft())
+            .filter(|u| u.nation == s1 && !u.archetype.role.is_strike_aircraft())
             .map(|u| u.max_hp)
             .sum();
 
@@ -2434,7 +2488,39 @@ impl SimWorld {
         rus_cfg: NationConfig,
         seed: u64,
     ) -> Self {
-        let mut world = Self::empty(map, player_nation, deu_cfg, rus_cfg, seed, false, false);
+        let enemy_nation = player_nation.default_rival();
+        let nations = NationCatalog::from_pair(deu_cfg, rus_cfg);
+        Self::new_sandbox_full(map, player_nation, enemy_nation, nations, seed)
+    }
+
+    pub fn new_sandbox_full(
+        map: &MapData,
+        player_nation: NationId,
+        enemy_nation: NationId,
+        nations: NationCatalog,
+        seed: u64,
+    ) -> Self {
+        let enemy_nation = if enemy_nation == player_nation {
+            player_nation.default_rival()
+        } else {
+            enemy_nation
+        };
+        let side_nations = if (player_nation == NationId::Germany && enemy_nation == NationId::Russia)
+            || (player_nation == NationId::Russia && enemy_nation == NationId::Germany)
+        {
+            [NationId::Germany, NationId::Russia]
+        } else {
+            [player_nation, enemy_nation]
+        };
+        let mut world = Self::empty_with_catalog(
+            map,
+            player_nation,
+            side_nations,
+            nations,
+            seed,
+            false,
+            false,
+        );
         world.sandbox_mode = true;
         world.fog_of_war_enabled = false;
         world.cp_deu = 99_999.0;
@@ -2516,14 +2602,12 @@ impl SimWorld {
         center_xz: [f32; 2],
         count: usize,
     ) -> Vec<UnitId> {
-        let arch = match nation {
-            NationId::Germany => &self.deu_cfg,
-            NationId::Russia => &self.rus_cfg,
-        }
-        .units
-        .iter()
-        .find(|a| a.id == archetype_id)
-        .cloned();
+        let arch = self
+            .nation_cfg(nation)
+            .units
+            .iter()
+            .find(|a| a.id == archetype_id)
+            .cloned();
         let Some(arch) = arch else {
             return Vec::new();
         };
@@ -2549,7 +2633,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: "Sandbox-Trupp".to_string(),
                 role_summary: "Frei platzierte Einheiten".to_string(),
                 unit_ids: Vec::new(),
@@ -2751,10 +2835,7 @@ impl SimWorld {
     }
 
     pub fn sandbox_toggle_doctrine(&mut self, nation: NationId, upg: TechUpgradeId) {
-        let tech = match nation {
-            NationId::Germany => &mut self.tech_deu,
-            NationId::Russia => &mut self.tech_rus,
-        };
+        let tech = self.tech_mut(nation);
         if let Some(pos) = tech.unlocked.iter().position(|&id| id == upg) {
             tech.unlocked.remove(pos);
         } else {
@@ -2791,9 +2872,10 @@ impl SimWorld {
     }
 
     pub fn sandbox_set_ai(&mut self, nation: NationId, enabled: bool) {
-        match nation {
-            NationId::Germany => self.ai_enabled_deu = enabled,
-            NationId::Russia => self.ai_enabled_rus = enabled,
+        if self.side_idx(nation) == 0 {
+            self.ai_enabled_deu = enabled;
+        } else {
+            self.ai_enabled_rus = enabled;
         }
     }
 
@@ -2811,7 +2893,7 @@ impl SimWorld {
         self.drones.push(ReconDrone {
             id,
             nation,
-            owner: default_owner_for_nation(nation),
+            owner: self.owner_for_nation(nation),
             center,
             pos: [px, py, pz],
             yaw: 0.0,
@@ -2834,10 +2916,7 @@ impl SimWorld {
         rus_cfg: NationConfig,
     ) -> Self {
         let mut world = Self::empty(map, nation, deu_cfg, rus_cfg, 1, false, false);
-        let cfg = match nation {
-            NationId::Germany => world.deu_cfg.clone(),
-            NationId::Russia => world.rus_cfg.clone(),
-        };
+        let cfg = world.nation_cfg(nation).clone();
 
         let roles = [
             UnitRole::MainBattleTank,
@@ -2865,7 +2944,7 @@ impl SimWorld {
         world.platoons.push(Platoon {
             id: pid,
             nation,
-            owner: default_owner_for_nation(nation),
+            owner: world.owner_for_nation(nation),
             name: "Fahrzeugschau".to_string(),
             role_summary: "Alle 5 Truppengattungen".to_string(),
             unit_ids,
@@ -3077,10 +3156,7 @@ impl SimWorld {
         entrench_town: bool,
         bridge_center: [f32; 2],
     ) -> Vec<UnitId> {
-        let cfg = match nation {
-            NationId::Germany => self.deu_cfg.clone(),
-            NationId::Russia => self.rus_cfg.clone(),
-        };
+        let cfg = self.nation_cfg(nation).clone();
         let fwd = [facing_yaw.sin(), facing_yaw.cos()];
         let right = [-fwd[1], fwd[0]];
 
@@ -3137,6 +3213,24 @@ impl SimWorld {
                 "Aufklärungszug",
                 "Artilleriezug",
             ),
+            NationId::China => (
+                "Panzerzug ZTZ-99A",
+                "Sturm-Schützenzug",
+                "Aufklärungszug",
+                "Artilleriezug",
+            ),
+            NationId::France => (
+                "Escadron Leclerc",
+                "Compagnie VBCI",
+                "Escadron AMX-10RC",
+                "Batterie CAESAR",
+            ),
+            NationId::Britain => (
+                "Armoured Troop Chally",
+                "Warrior Company",
+                "CVR(T) Recce",
+                "AS-90 Battery",
+            ),
         };
 
         // MBTs.
@@ -3160,7 +3254,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: mbt_name.to_string(),
                 role_summary: format!("{}× KPz", n),
                 unit_ids: ids,
@@ -3242,7 +3336,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: ifv_name.to_string(),
                 role_summary: summary,
                 unit_ids: ids,
@@ -3278,7 +3372,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: rec_name.to_string(),
                 role_summary: format!("{n}× AUFK"),
                 unit_ids: ids,
@@ -3313,7 +3407,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: spg_name.to_string(),
                 role_summary: format!("{n}× ART"),
                 unit_ids: ids,
@@ -3450,7 +3544,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: "Unterstützungszug".to_string(),
                 role_summary: summary_parts.join(" / "),
                 unit_ids: ids,
@@ -3485,7 +3579,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: "Heeresflieger".to_string(),
                 role_summary: format!("{n}× HUB"),
                 unit_ids: ids,
@@ -3531,7 +3625,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: "Jagdstaffel".to_string(),
                 role_summary: format!("{n}× ABJ"),
                 unit_ids: ids,
@@ -3606,10 +3700,7 @@ impl SimWorld {
         entrench_town: bool,
         bridge_center: [f32; 2],
     ) -> Vec<UnitId> {
-        let cfg = match nation {
-            NationId::Germany => self.deu_cfg.clone(),
-            NationId::Russia => self.rus_cfg.clone(),
-        };
+        let cfg = self.nation_cfg(nation).clone();
         let fwd = [facing_yaw.sin(), facing_yaw.cos()];
         let right = [-fwd[1], fwd[0]];
 
@@ -3632,6 +3723,24 @@ impl SimWorld {
                 "Mot-Schützenzug",
                 "Aufklärungszug",
                 "Artilleriezug",
+            ),
+            NationId::China => (
+                "Panzerzug ZTZ-99A",
+                "Sturm-Schützenzug",
+                "Aufklärungszug",
+                "Artilleriezug",
+            ),
+            NationId::France => (
+                "Escadron Leclerc",
+                "Compagnie VBCI",
+                "Escadron AMX-10RC",
+                "Batterie CAESAR",
+            ),
+            NationId::Britain => (
+                "Armoured Troop Chally",
+                "Warrior Company",
+                "CVR(T) Recce",
+                "AS-90 Battery",
             ),
         };
 
@@ -3665,7 +3774,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid_mbt,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: mbt_name.to_string(),
                 role_summary: format!("{}× KPz", mbt_n),
                 unit_ids: mbt_ids,
@@ -3743,7 +3852,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid_ifv,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: ifv_name.to_string(),
                 role_summary: format!("{}× SPz / {}× INF", ifv_n, inf_count),
                 unit_ids: ifv_platoon_ids,
@@ -3778,7 +3887,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid_rec,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: rec_name.to_string(),
                 role_summary: format!("{}× AUFK", recon_n),
                 unit_ids: rec_ids,
@@ -3812,7 +3921,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid_spg,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: spg_name.to_string(),
                 role_summary: format!("{}× ART", spg_n),
                 unit_ids: spg_ids,
@@ -3938,7 +4047,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid_sup,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: "Unterstützungszug".to_string(),
                 role_summary: summary_parts.join(" / "),
                 unit_ids: sup_ids,
@@ -4127,7 +4236,7 @@ impl SimWorld {
             id,
             platoon_id,
             nation,
-            owner: default_owner_for_nation(nation),
+            owner: self.owner_for_nation(nation),
             callsign,
             pos: [xz[0], y, xz[1]],
             vel: [0.0; 3],
@@ -4229,42 +4338,77 @@ impl SimWorld {
     }
 
     #[inline]
+    pub fn nation_cfg(&self, nation: NationId) -> &NationConfig {
+        self.nations.get(nation)
+    }
+
+    #[inline]
+    pub fn side_idx(&self, nation: NationId) -> usize {
+        if nation == self.side_nations[0] {
+            0
+        } else if nation == self.side_nations[1] {
+            1
+        } else if matches!(nation, NationId::Germany | NationId::France | NationId::Britain) {
+            0
+        } else {
+            1
+        }
+    }
+
+    #[inline]
+    pub fn enemy_nation_of(&self, nation: NationId) -> NationId {
+        if nation == self.side_nations[0] {
+            self.side_nations[1]
+        } else if nation == self.side_nations[1] {
+            self.side_nations[0]
+        } else {
+            nation.default_rival()
+        }
+    }
+
+    #[inline]
+    pub(crate) fn owner_for_nation(&self, nation: NationId) -> PlayerId {
+        PlayerId(self.side_idx(nation) as u8)
+    }
+
+    #[inline]
     pub fn cp_for(&self, nation: NationId) -> f32 {
-        match nation {
-            NationId::Germany => self.cp_deu,
-            NationId::Russia => self.cp_rus,
+        if self.side_idx(nation) == 0 {
+            self.cp_deu
+        } else {
+            self.cp_rus
         }
     }
 
     #[inline]
     pub(crate) fn cp_mut(&mut self, nation: NationId) -> &mut f32 {
-        match nation {
-            NationId::Germany => &mut self.cp_deu,
-            NationId::Russia => &mut self.cp_rus,
+        if self.side_idx(nation) == 0 {
+            &mut self.cp_deu
+        } else {
+            &mut self.cp_rus
         }
     }
 
     #[inline]
     pub fn tech_for(&self, nation: NationId) -> &TechTreeState {
-        match nation {
-            NationId::Germany => &self.tech_deu,
-            NationId::Russia => &self.tech_rus,
+        if self.side_idx(nation) == 0 {
+            &self.tech_deu
+        } else {
+            &self.tech_rus
         }
     }
 
     #[inline]
     pub(crate) fn tech_mut(&mut self, nation: NationId) -> &mut TechTreeState {
-        match nation {
-            NationId::Germany => &mut self.tech_deu,
-            NationId::Russia => &mut self.tech_rus,
+        if self.side_idx(nation) == 0 {
+            &mut self.tech_deu
+        } else {
+            &mut self.tech_rus
         }
     }
 
     pub(crate) fn homebase_for(&self, nation: NationId) -> Option<&HomebaseSite> {
-        let side = match nation {
-            NationId::Germany => 0,
-            NationId::Russia => 1,
-        };
+        let side = self.side_idx(nation) as u8;
         self.homebases.iter().find(|h| h.side == side)
     }
 
@@ -4272,9 +4416,10 @@ impl SimWorld {
         if let Some(hb) = self.homebase_for(nation) {
             return hb.helipad;
         }
-        match nation {
-            NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
-            NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
+        if self.side_idx(nation) == 0 {
+            [map.size_m * 0.14, map.size_m * 0.5]
+        } else {
+            [map.size_m * 0.86, map.size_m * 0.5]
         }
     }
 
@@ -4282,9 +4427,10 @@ impl SimWorld {
         if let Some(hb) = self.homebase_for(nation) {
             return hb.runway_start;
         }
-        match nation {
-            NationId::Germany => [map.size_m * 0.08, map.size_m * 0.5],
-            NationId::Russia => [map.size_m * 0.92, map.size_m * 0.5],
+        if self.side_idx(nation) == 0 {
+            [map.size_m * 0.08, map.size_m * 0.5]
+        } else {
+            [map.size_m * 0.92, map.size_m * 0.5]
         }
     }
 
@@ -4300,16 +4446,18 @@ impl SimWorld {
     }
 
     pub fn airstrike_charges_for(&self, nation: NationId) -> u8 {
-        match nation {
-            NationId::Germany => self.airstrike_charges_deu,
-            NationId::Russia => self.airstrike_charges_rus,
+        if self.side_idx(nation) == 0 {
+            self.airstrike_charges_deu
+        } else {
+            self.airstrike_charges_rus
         }
     }
 
     fn airstrike_charges_mut(&mut self, nation: NationId) -> &mut u8 {
-        match nation {
-            NationId::Germany => &mut self.airstrike_charges_deu,
-            NationId::Russia => &mut self.airstrike_charges_rus,
+        if self.side_idx(nation) == 0 {
+            &mut self.airstrike_charges_deu
+        } else {
+            &mut self.airstrike_charges_rus
         }
     }
 
@@ -4328,10 +4476,11 @@ impl SimWorld {
 
     pub fn set_ai_difficulty(&mut self, difficulty: AiDifficulty) {
         if !(self.ai_enabled_deu && self.ai_enabled_rus) {
-            let ai_nation = enemy_of(self.player_nation);
-            let is_ai = match ai_nation {
-                NationId::Germany => self.ai_enabled_deu,
-                NationId::Russia => self.ai_enabled_rus,
+            let ai_nation = self.enemy_nation_of(self.player_nation);
+            let is_ai = if self.side_idx(ai_nation) == 0 {
+                self.ai_enabled_deu
+            } else {
+                self.ai_enabled_rus
             };
             if is_ai && !self.mission_mode.uses_live_economy() {
                 // Fixed-force modes: fair preset doctrines & finite CAS charges (no BP cheating).
@@ -4371,17 +4520,19 @@ impl SimWorld {
         } else {
             0.0
         };
-        let kills = match nation {
-            NationId::Germany => self.stats.kills_deu,
-            NationId::Russia => self.stats.kills_rus,
+        let kills = if self.side_idx(nation) == 0 {
+            self.stats.kills_deu
+        } else {
+            self.stats.kills_rus
         };
         let kill_bonus = (kills as f32 * 0.25).min(2.5);
         let base = 6.0 + zone_bonus + kill_bonus;
         let is_single_ai = !(self.ai_enabled_deu && self.ai_enabled_rus)
             && nation != self.player_nation
-            && match nation {
-                NationId::Germany => self.ai_enabled_deu,
-                NationId::Russia => self.ai_enabled_rus,
+            && if self.side_idx(nation) == 0 {
+                self.ai_enabled_deu
+            } else {
+                self.ai_enabled_rus
             };
         if is_single_ai {
             base * self.ai_difficulty.cp_income_mult()
@@ -4391,9 +4542,10 @@ impl SimWorld {
     }
 
     fn strength_pct(&self, nation: NationId) -> f32 {
-        let initial = match nation {
-            NationId::Germany => self.initial_hp_deu,
-            NationId::Russia => self.initial_hp_rus,
+        let initial = if self.side_idx(nation) == 0 {
+            self.initial_hp_deu
+        } else {
+            self.initial_hp_rus
         };
         let cur: f32 = self
             .units
@@ -4459,9 +4611,10 @@ impl SimWorld {
     }
 
     pub fn drone_cooldown_for(&self, nation: NationId) -> f32 {
-        match nation {
-            NationId::Germany => self.drone_cooldown_deu,
-            NationId::Russia => self.drone_cooldown_rus,
+        if self.side_idx(nation) == 0 {
+            self.drone_cooldown_deu
+        } else {
+            self.drone_cooldown_rus
         }
     }
 
@@ -4506,6 +4659,8 @@ impl SimWorld {
         };
         SimHudView {
             player_nation: self.player_nation,
+            enemy_nation: self.enemy_nation_of(self.player_nation),
+            side_nations: self.side_nations,
             sim_time_sec: self.sim_time_sec,
             match_duration_sec: self.match_duration_sec,
             vp_deu: self.vp_deu,
@@ -4521,8 +4676,8 @@ impl SimWorld {
             prep_time_remaining: self.prep_time_remaining,
             cp_player,
             cp_income_per_sec,
-            strength_deu_pct: self.strength_pct(NationId::Germany),
-            strength_rus_pct: self.strength_pct(NationId::Russia),
+            strength_deu_pct: self.strength_pct(self.side_nations[0]),
+            strength_rus_pct: self.strength_pct(self.side_nations[1]),
             tech_player,
             taskforces: &self.taskforces,
             homebases: &self.homebases,
@@ -5520,9 +5675,10 @@ impl SimWorld {
         if use_live_econ {
             *self.cp_mut(nation) -= 110.0;
         }
-        match nation {
-            NationId::Germany => self.drone_cooldown_deu = 95.0,
-            NationId::Russia => self.drone_cooldown_rus = 95.0,
+        if self.side_idx(nation) == 0 {
+            self.drone_cooldown_deu = 95.0;
+        } else {
+            self.drone_cooldown_rus = 95.0;
         }
         let center = [
             target_xz[0].clamp(40.0, map.size_m - 40.0),
@@ -5537,7 +5693,7 @@ impl SimWorld {
         self.drones.push(ReconDrone {
             id,
             nation,
-            owner: default_owner_for_nation(nation),
+            owner: self.owner_for_nation(nation),
             center,
             pos: [px, py, pz],
             yaw: 0.0,
@@ -5645,6 +5801,7 @@ impl SimWorld {
         self.nav = new_nav;
 
         // Sink non-amphibious ground units standing over deep water on the collapsed span.
+        let side_nations = self.side_nations;
         let mut sunk_logs = Vec::new();
         for u in &mut self.units {
             if !u.alive
@@ -5666,15 +5823,21 @@ impl SimWorld {
                 u.waypoints.clear();
                 u.current_target = None;
                 u.wreck_smoke_timer = 15.0;
-                match u.nation {
-                    NationId::Germany => {
-                        self.stats.losses_deu += 1;
-                        self.stats.kills_rus += 1;
-                    }
-                    NationId::Russia => {
-                        self.stats.losses_rus += 1;
-                        self.stats.kills_deu += 1;
-                    }
+                let sidx = if u.nation == side_nations[0] {
+                    0
+                } else if u.nation == side_nations[1] {
+                    1
+                } else if matches!(u.nation, NationId::Germany | NationId::France | NationId::Britain) {
+                    0
+                } else {
+                    1
+                };
+                if sidx == 0 {
+                    self.stats.losses_deu += 1;
+                    self.stats.kills_rus += 1;
+                } else {
+                    self.stats.losses_rus += 1;
+                    self.stats.kills_deu += 1;
                 }
                 sunk_logs.push((u.nation, format!("{} ist im Fluss versunken!", u.callsign)));
             }
@@ -5694,14 +5857,12 @@ impl SimWorld {
         if !self.mission_mode.uses_live_economy() {
             return None;
         }
-        let arch = match nation {
-            NationId::Germany => &self.deu_cfg,
-            NationId::Russia => &self.rus_cfg,
-        }
-        .units
-        .iter()
-        .find(|a| a.id == archetype_id)
-        .cloned()?;
+        let arch = self
+            .nation_cfg(nation)
+            .units
+            .iter()
+            .find(|a| a.id == archetype_id)
+            .cloned()?;
 
         if self.tech_for(nation).max_unlocked_tier() < arch.tech_tier {
             return None;
@@ -5729,11 +5890,10 @@ impl SimWorld {
         } else {
             let base = if let Some(hb) = self.homebase_for(nation) {
                 hb.center
+            } else if self.side_idx(nation) == 0 {
+                [map.size_m * 0.14, map.size_m * 0.5]
             } else {
-                match nation {
-                    NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
-                    NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
-                }
+                [map.size_m * 0.86, map.size_m * 0.5]
             };
             let idx = self.next_unit_id as f32;
             let raw = [
@@ -5765,7 +5925,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: new_pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: platoon_name.to_string(),
                 role_summary: if is_int {
                     "Abfangjäger".to_string()
@@ -5827,14 +5987,12 @@ impl SimWorld {
         archetype_id: &str,
         target_xz: [f32; 2],
     ) -> bool {
-        let Some(arch) = match nation {
-            NationId::Germany => &self.deu_cfg,
-            NationId::Russia => &self.rus_cfg,
-        }
-        .units
-        .iter()
-        .find(|a| a.id == archetype_id && a.role.is_strike_aircraft())
-        .cloned() else {
+        let Some(arch) = self
+            .nation_cfg(nation)
+            .units
+            .iter()
+            .find(|a| a.id == archetype_id && a.role.is_strike_aircraft())
+            .cloned() else {
             return false;
         };
 
@@ -5856,14 +6014,13 @@ impl SimWorld {
 
         let (runway_start, runway_end) = if let Some(hb) = self.homebase_for(nation) {
             (hb.runway_start, hb.runway_end)
+        } else if self.side_idx(nation) == 0 {
+            ([40.0, map.size_m * 0.5], [320.0, map.size_m * 0.5])
         } else {
-            match nation {
-                NationId::Germany => ([40.0, map.size_m * 0.5], [320.0, map.size_m * 0.5]),
-                NationId::Russia => (
-                    [map.size_m - 40.0, map.size_m * 0.5],
-                    [map.size_m - 320.0, map.size_m * 0.5],
-                ),
-            }
+            (
+                [map.size_m - 40.0, map.size_m * 0.5],
+                [map.size_m - 320.0, map.size_m * 0.5],
+            )
         };
         let yaw = yaw_from_dir(runway_end[0] - runway_start[0], runway_end[1] - runway_start[1]);
         let clamped_target = [
@@ -5874,6 +6031,9 @@ impl SimWorld {
         let platoon_name = match nation {
             NationId::Germany => "Luftwaffe",
             NationId::Russia => "Luftstreitkräfte",
+            NationId::China => "PLAAF Luftschlag",
+            NationId::France => "Armée de l'Air",
+            NationId::Britain => "Royal Air Force",
         };
         let pid = if let Some(p) = self
             .platoons
@@ -5886,7 +6046,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: new_pid,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: platoon_name.to_string(),
                 role_summary: "CAS-Luftunterstützung".to_string(),
                 unit_ids: Vec::new(),
@@ -5983,7 +6143,7 @@ impl SimWorld {
             self.taskforces.push(CommanderTaskforce {
                 id: tf_id,
                 nation,
-                owner: default_owner_for_nation(nation),
+                owner: self.owner_for_nation(nation),
                 name: tf_name.to_string(),
                 stance,
                 objective_xz: init_obj,
@@ -6194,7 +6354,7 @@ impl SimWorld {
             .map(|h| h.center)
             .unwrap_or_else(|| self.center_of_faction(nation));
         let enemy_anchor = self
-            .homebase_for(enemy_of(nation))
+            .homebase_for(self.enemy_nation_of(nation))
             .map(|h| h.center)
             .unwrap_or_else(|| [map.size_m - home_anchor[0], map.size_m - home_anchor[1]]);
         let axis = {
@@ -6715,7 +6875,7 @@ impl SimWorld {
             self.update_taskforces(map);
         }
 
-        let enemy_nation = enemy_of(self.player_nation);
+        let enemy_nation = self.enemy_nation_of(self.player_nation);
         for t in &mut self.ai_next_think {
             *t -= dt;
         }
@@ -6742,18 +6902,20 @@ impl SimWorld {
             }
         } else {
             let base_diff = self.effective_ai_difficulty();
+            let s0 = self.side_nations[0];
+            let s1 = self.side_nations[1];
             if self.ai_enabled_deu && self.ai_next_think[0] <= 0.0 {
                 let diff = self.ai_difficulty_override[0].unwrap_or(base_diff);
                 self.ai_next_think[0] = diff.ai_interval_sec();
-                if !(self.prep_time_remaining > 0.0 && enemy_nation == NationId::Germany) {
-                    self.run_tactical_ai(PlayerId(0), NationId::Germany, diff, map);
+                if !(self.prep_time_remaining > 0.0 && enemy_nation == s0) {
+                    self.run_tactical_ai(PlayerId(0), s0, diff, map);
                 }
             }
             if self.ai_enabled_rus && self.ai_next_think[1] <= 0.0 {
                 let diff = self.ai_difficulty_override[1].unwrap_or(base_diff);
                 self.ai_next_think[1] = diff.ai_interval_sec();
-                if !(self.prep_time_remaining > 0.0 && enemy_nation == NationId::Russia) {
-                    self.run_tactical_ai(PlayerId(1), NationId::Russia, diff, map);
+                if !(self.prep_time_remaining > 0.0 && enemy_nation == s1) {
+                    self.run_tactical_ai(PlayerId(1), s1, diff, map);
                 }
             }
         }
@@ -6766,7 +6928,7 @@ impl SimWorld {
     }
 
     fn spawn_defense_wave(&mut self, map: &MapData) {
-        let enemy_nation = enemy_of(self.player_nation);
+        let enemy_nation = self.enemy_nation_of(self.player_nation);
         let tc = map.town_center;
         let bridge_center = map
             .bridges
@@ -6777,7 +6939,7 @@ impl SimWorld {
             self.safe_spawn_xz(map, hb.center, false)
         } else {
             let axis = find_spawn_axis(map);
-            let sign = if enemy_nation == NationId::Germany {
+            let sign = if self.side_idx(enemy_nation) == 0 {
                 -1.0
             } else {
                 1.0
@@ -6830,10 +6992,7 @@ impl SimWorld {
             bridge_center,
         );
         if heli_n > 0 {
-            let cfg = match enemy_nation {
-                NationId::Germany => self.deu_cfg.clone(),
-                NationId::Russia => self.rus_cfg.clone(),
-            };
+            let cfg = self.nation_cfg(enemy_nation).clone();
             let h_arch = find_archetype(&cfg, UnitRole::AttackHelicopter);
             let hp_xz = self.helipad_for(map, enemy_nation);
             let pid = self.alloc_platoon_id();
@@ -6849,7 +7008,7 @@ impl SimWorld {
             self.platoons.push(Platoon {
                 id: pid,
                 nation: enemy_nation,
-                owner: default_owner_for_nation(enemy_nation),
+                owner: self.owner_for_nation(enemy_nation),
                 name: "Sturm-Heeresflieger".to_string(),
                 role_summary: "1× HUB".to_string(),
                 unit_ids: vec![uid],
@@ -6861,9 +7020,10 @@ impl SimWorld {
             .iter()
             .filter_map(|&id| self.find_unit(id).map(|u| u.max_hp))
             .sum();
-        match enemy_nation {
-            NationId::Germany => self.initial_hp_deu += added_hp,
-            NationId::Russia => self.initial_hp_rus += added_hp,
+        if self.side_idx(enemy_nation) == 0 {
+            self.initial_hp_deu += added_hp;
+        } else {
+            self.initial_hp_rus += added_hp;
         }
 
         let combat_ids: Vec<UnitId> = wave_ids
@@ -7291,7 +7451,7 @@ impl SimWorld {
                         m_spotted_mask |= bt;
                         m_spotted = true;
                         logs.push((
-                            Some(enemy_of(m_nation)),
+                            Some(self.enemy_nation_of(m_nation)),
                             "Feindliches Minenfeld aufgeklärt!".to_string(),
                         ));
                     }
@@ -7309,7 +7469,7 @@ impl SimWorld {
                         m_spotted_mask |= bt;
                         m_spotted = true;
                         logs.push((
-                            Some(enemy_of(m_nation)),
+                            Some(self.enemy_nation_of(m_nation)),
                             "Feindliches Minenfeld aufgeklärt!".to_string(),
                         ));
                     }
@@ -7409,17 +7569,14 @@ impl SimWorld {
             self.units[ui].order = UnitOrder::Idle;
             self.units[ui].waypoints.clear();
             self.units[ui].wreck_smoke_timer = 90.0;
-            match dead_nation {
-                NationId::Germany => {
-                    self.stats.losses_deu += 1;
-                    self.stats.kills_rus += 1;
-                    self.cp_rus += (dead_cost as f32 * 0.15).clamp(15.0, 50.0);
-                }
-                NationId::Russia => {
-                    self.stats.losses_rus += 1;
-                    self.stats.kills_deu += 1;
-                    self.cp_deu += (dead_cost as f32 * 0.15).clamp(15.0, 50.0);
-                }
+            if self.side_idx(dead_nation) == 0 {
+                self.stats.losses_deu += 1;
+                self.stats.kills_rus += 1;
+                self.cp_rus += (dead_cost as f32 * 0.08).clamp(8.0, 28.0);
+            } else {
+                self.stats.losses_rus += 1;
+                self.stats.kills_deu += 1;
+                self.cp_deu += (dead_cost as f32 * 0.08).clamp(8.0, 28.0);
             }
             self.explosions.push(ExplosionEvent {
                 pos: [dead_pos[0], dead_pos[1] + 1.5, dead_pos[2]],
@@ -7428,7 +7585,7 @@ impl SimWorld {
                 duration: 2.2,
                 kind: ExplosionKind::UnitDestroyed,
             });
-            logs.push((Some(enemy_of(dead_nation)), format!("Mine zerstört {dead_cs}!")));
+            logs.push((Some(self.enemy_nation_of(dead_nation)), format!("Mine zerstört {dead_cs}!")));
         }
 
         for (nat, txt) in logs {
@@ -7961,7 +8118,7 @@ impl SimWorld {
 
             // Threat axis points from objective toward nearest spotted enemy (<1500m) or enemy homebase.
             let enemy_base = self
-                .homebase_for(enemy_of(nation))
+                .homebase_for(self.enemy_nation_of(nation))
                 .map(|h| h.center)
                 .unwrap_or_else(|| {
                     let own = self
@@ -8861,11 +9018,10 @@ impl SimWorld {
                                     hb.runway_start[0] + (rx / l) * 650.0,
                                     hb.runway_start[1] + (rz / l) * 650.0,
                                 ]
+                            } else if self.side_idx(nation) == 0 {
+                                [-300.0, map.size_m * 0.5]
                             } else {
-                                match nation {
-                                    NationId::Germany => [-300.0, map.size_m * 0.5],
-                                    NationId::Russia => [map.size_m + 300.0, map.size_m * 0.5],
-                                }
+                                [map.size_m + 300.0, map.size_m * 0.5]
                             };
                             self.units[i].airstrike_stage = 3;
                             self.units[i].waypoints = vec![egress];
@@ -9681,7 +9837,7 @@ impl SimWorld {
                     self.minefields.push(Minefield {
                         id: mid,
                         nation,
-                        owner: default_owner_for_nation(nation),
+                        owner: self.owner_for_nation(nation),
                         center: target_xz,
                         radius_m: 26.0,
                         charges: 4,
@@ -9817,7 +9973,7 @@ impl SimWorld {
                     self.units[i].firing_reveal_timer = 4.0;
                     let tgt_y = sample_walkable_y(map, target[0], target[1]);
                     if kind == ProjectileKind::ArtilleryHe {
-                        let opp = enemy_of(my_nation);
+                        let opp = self.enemy_nation_of(my_nation);
                         if self.tech_for(opp).has_precision_arty() {
                             self.counter_battery_pings.push(CounterBatteryPing {
                                 pos: [my_pos[0], my_pos[1] + 4.0, my_pos[2]],
@@ -9854,7 +10010,7 @@ impl SimWorld {
 
             // Pick target: respect explicit AttackTarget if valid, else best spotted threat (respecting ROE!).
             let my_fire_rule = self.units[i].fire_rule;
-            let my_spotted_by_enemy = self.units[i].is_spotted_for(enemy_of(my_nation), player_nation);
+            let my_spotted_by_enemy = self.units[i].is_spotted_for(self.enemy_nation_of(my_nation), player_nation);
             let mut chosen_idx: Option<usize> = None;
             let mut chosen_use_atgm = false;
 
@@ -11010,20 +11166,17 @@ impl SimWorld {
             self.units[ti].wreck_smoke_timer = 90.0;
 
             let dead_owner = self.units[ti].owner;
-            match dead_nation {
-                NationId::Germany => {
-                    self.stats.losses_deu += 1;
-                    self.stats.kills_rus += 1;
-                    if !self.is_multiplayer && self.uses_live_economy {
-                        self.cp_rus += (dead_cost_cp as f32 * 0.08).clamp(8.0, 28.0);
-                    }
+            if self.side_idx(dead_nation) == 0 {
+                self.stats.losses_deu += 1;
+                self.stats.kills_rus += 1;
+                if !self.is_multiplayer && self.uses_live_economy {
+                    self.cp_rus += (dead_cost_cp as f32 * 0.08).clamp(8.0, 28.0);
                 }
-                NationId::Russia => {
-                    self.stats.losses_rus += 1;
-                    self.stats.kills_deu += 1;
-                    if !self.is_multiplayer && self.uses_live_economy {
-                        self.cp_deu += (dead_cost_cp as f32 * 0.08).clamp(8.0, 28.0);
-                    }
+            } else {
+                self.stats.losses_rus += 1;
+                self.stats.kills_deu += 1;
+                if !self.is_multiplayer && self.uses_live_economy {
+                    self.cp_deu += (dead_cost_cp as f32 * 0.08).clamp(8.0, 28.0);
                 }
             }
             if let Some(vp) = self.player_state_mut(dead_owner) {
@@ -11096,6 +11249,8 @@ impl SimWorld {
             return;
         }
 
+        let s0 = self.side_nations[0];
+        let s1 = self.side_nations[1];
         if self.mission_mode != MissionMode::Annihilation && !self.zones.is_empty() {
             let mut zone_logs: Vec<(Option<NationId>, String)> = Vec::new();
             for z in &mut self.zones {
@@ -11114,9 +11269,10 @@ impl SimWorld {
                             UnitRole::Logistics => 0.2,
                             _ => 0.8,
                         };
-                        match u.nation {
-                            NationId::Germany => w_deu += w,
-                            NationId::Russia => w_rus += w,
+                        if u.nation == s0 {
+                            w_deu += w;
+                        } else if u.nation == s1 {
+                            w_rus += w;
                         }
                     }
                 }
@@ -11137,12 +11293,12 @@ impl SimWorld {
                 }
 
                 if z.capture_progress >= 0.99 {
-                    z.owner = Some(NationId::Germany);
+                    z.owner = Some(s0);
                 } else if z.capture_progress <= -0.99 {
-                    z.owner = Some(NationId::Russia);
-                } else if prev_owner == Some(NationId::Germany) && z.capture_progress <= 0.0 {
+                    z.owner = Some(s1);
+                } else if prev_owner == Some(s0) && z.capture_progress <= 0.0 {
                     z.owner = None;
-                } else if prev_owner == Some(NationId::Russia) && z.capture_progress >= 0.0 {
+                } else if prev_owner == Some(s1) && z.capture_progress >= 0.0 {
                     z.owner = None;
                 }
 
@@ -11156,24 +11312,22 @@ impl SimWorld {
                 }
 
                 if self.mission_mode == MissionMode::Conquest {
-                    match z.owner {
-                        Some(NationId::Germany) => {
-                            self.vp_deu += 2.2 * dt;
-                            self.team_vp[0] = self.vp_deu;
-                        }
-                        Some(NationId::Russia) => {
-                            self.vp_rus += 2.2 * dt;
-                            self.team_vp[1] = self.vp_rus;
-                        }
-                        None => {}
+                    if z.owner == Some(s0) {
+                        self.vp_deu += 2.2 * dt;
+                        self.team_vp[0] = self.vp_deu;
+                    } else if z.owner == Some(s1) {
+                        self.vp_rus += 2.2 * dt;
+                        self.team_vp[1] = self.vp_rus;
                     }
                 }
-                z.owner_team = match z.owner {
-                    Some(NationId::Germany) => Some(0),
-                    Some(NationId::Russia) => Some(1),
-                    None => None,
+                z.owner_team = if z.owner == Some(s0) {
+                    Some(0)
+                } else if z.owner == Some(s1) {
+                    Some(1)
+                } else {
+                    None
                 };
-                z.owner_player = z.owner.map(default_owner_for_nation);
+                z.owner_player = z.owner_team.map(PlayerId);
                 if z.capture_progress > 0.01 {
                     z.capturing_team = Some(0);
                     z.capture_strength = z.capture_progress.clamp(0.0, 1.0);
@@ -11196,28 +11350,28 @@ impl SimWorld {
             return;
         }
         let deu_combat_alive = self.units.iter().any(|u| {
-            u.nation == NationId::Germany
+            u.nation == s0
                 && u.alive
                 && !u.archetype.role.is_logistics()
                 && !u.archetype.role.is_strike_aircraft()
         });
         let rus_combat_alive = self.units.iter().any(|u| {
-            u.nation == NationId::Russia
+            u.nation == s1
                 && u.alive
                 && !u.archetype.role.is_logistics()
                 && !u.archetype.role.is_strike_aircraft()
         });
-        let deu_ever = self.units.iter().any(|u| u.nation == NationId::Germany);
-        let rus_ever = self.units.iter().any(|u| u.nation == NationId::Russia);
+        let deu_ever = self.units.iter().any(|u| u.nation == s0);
+        let rus_ever = self.units.iter().any(|u| u.nation == s1);
 
         if self.mission_mode == MissionMode::Assault {
             let pn = self.player_nation;
-            let en = enemy_of(pn);
+            let en = self.enemy_nation_of(pn);
             let p_zones = self.zones.iter().filter(|z| z.owner == Some(pn)).count();
             let p_str = self.strength_pct(pn);
             let e_str = self.strength_pct(en);
-            let p_alive = if pn == NationId::Germany { deu_combat_alive } else { rus_combat_alive };
-            let e_alive = if en == NationId::Germany { deu_combat_alive } else { rus_combat_alive };
+            let p_alive = if pn == s0 { deu_combat_alive } else { rus_combat_alive };
+            let e_alive = if en == s0 { deu_combat_alive } else { rus_combat_alive };
             let total_z = self.zones.len().max(1);
 
             if deu_ever && rus_ever && (p_zones >= total_z || !e_alive || e_str < 12.0) && p_alive {
@@ -11244,12 +11398,12 @@ impl SimWorld {
 
         if self.mission_mode == MissionMode::Defense {
             let pn = self.player_nation;
-            let en = enemy_of(pn);
+            let en = self.enemy_nation_of(pn);
             let e_zones = self.zones.iter().filter(|z| z.owner == Some(en)).count();
             let p_str = self.strength_pct(pn);
             let e_str = self.strength_pct(en);
-            let p_alive = if pn == NationId::Germany { deu_combat_alive } else { rus_combat_alive };
-            let e_alive = if en == NationId::Germany { deu_combat_alive } else { rus_combat_alive };
+            let p_alive = if pn == s0 { deu_combat_alive } else { rus_combat_alive };
+            let e_alive = if en == s0 { deu_combat_alive } else { rus_combat_alive };
             let total_z = self.zones.len().max(1);
 
             if deu_ever && rus_ever && (e_zones >= total_z || !p_alive || p_str < 12.0) {
@@ -11280,61 +11434,61 @@ impl SimWorld {
         }
 
         if self.mission_mode == MissionMode::Annihilation {
-            let s_deu = self.strength_pct(NationId::Germany);
-            let s_rus = self.strength_pct(NationId::Russia);
+            let s_deu = self.strength_pct(s0);
+            let s_rus = self.strength_pct(s1);
             if deu_ever && rus_ever && (s_rus < 12.0 || !rus_combat_alive) && deu_combat_alive {
-                self.outcome = BattleOutcome::Victory(NationId::Germany);
+                self.outcome = BattleOutcome::Victory(s0);
                 self.log_event(
-                    Some(NationId::Germany),
-                    "Vernichtungssieg für Deutschland!".to_string(),
+                    Some(s0),
+                    format!("Vernichtungssieg für {}!", s0.label_de()),
                 );
             } else if deu_ever
                 && rus_ever
                 && (s_deu < 12.0 || !deu_combat_alive)
                 && rus_combat_alive
             {
-                self.outcome = BattleOutcome::Victory(NationId::Russia);
+                self.outcome = BattleOutcome::Victory(s1);
                 self.log_event(
-                    Some(NationId::Russia),
-                    "Vernichtungssieg für Russland!".to_string(),
+                    Some(s1),
+                    format!("Vernichtungssieg für {}!", s1.label_de()),
                 );
             } else if self.sim_time_sec >= self.match_duration_sec {
                 self.outcome = if (s_deu - s_rus).abs() < 2.0 {
                     BattleOutcome::Draw
                 } else if s_deu > s_rus {
-                    BattleOutcome::Victory(NationId::Germany)
+                    BattleOutcome::Victory(s0)
                 } else {
-                    BattleOutcome::Victory(NationId::Russia)
+                    BattleOutcome::Victory(s1)
                 };
             }
             return;
         }
 
         if self.vp_deu >= self.vp_limit && self.vp_rus < self.vp_limit {
-            self.outcome = BattleOutcome::Victory(NationId::Germany);
-            self.log_event(Some(NationId::Germany), "Sieg für Deutschland!".to_string());
+            self.outcome = BattleOutcome::Victory(s0);
+            self.log_event(Some(s0), format!("Sieg für {}!", s0.label_de()));
         } else if self.vp_rus >= self.vp_limit && self.vp_deu < self.vp_limit {
-            self.outcome = BattleOutcome::Victory(NationId::Russia);
-            self.log_event(Some(NationId::Russia), "Sieg für Russland!".to_string());
+            self.outcome = BattleOutcome::Victory(s1);
+            self.log_event(Some(s1), format!("Sieg für {}!", s1.label_de()));
         } else if deu_ever && rus_ever && !rus_combat_alive && deu_combat_alive {
-            self.outcome = BattleOutcome::Victory(NationId::Germany);
+            self.outcome = BattleOutcome::Victory(s0);
             self.log_event(
-                Some(NationId::Germany),
-                "Feind vernichtet — Sieg DEU!".to_string(),
+                Some(s0),
+                format!("Feind vernichtet — Sieg {}!", s0.short_code()),
             );
         } else if deu_ever && rus_ever && !deu_combat_alive && rus_combat_alive {
-            self.outcome = BattleOutcome::Victory(NationId::Russia);
+            self.outcome = BattleOutcome::Victory(s1);
             self.log_event(
-                Some(NationId::Russia),
-                "Feind vernichtet — Sieg RUS!".to_string(),
+                Some(s1),
+                format!("Feind vernichtet — Sieg {}!", s1.short_code()),
             );
         } else if self.sim_time_sec >= self.match_duration_sec {
             self.outcome = if (self.vp_deu - self.vp_rus).abs() < 1.0 {
                 BattleOutcome::Draw
             } else if self.vp_deu > self.vp_rus {
-                BattleOutcome::Victory(NationId::Germany)
+                BattleOutcome::Victory(s0)
             } else {
-                BattleOutcome::Victory(NationId::Russia)
+                BattleOutcome::Victory(s1)
             };
         }
     }
@@ -11803,17 +11957,28 @@ impl SimWorld {
         rules: MatchRules,
         slots: &[PlayerSlotConfig],
     ) -> Self {
+        let nations = NationCatalog::from_pair(deu_cfg, rus_cfg);
+        Self::new_multiplayer_battle_full(map, local_player_id, nations, rules, slots)
+    }
+
+    pub fn new_multiplayer_battle_full(
+        map: &MapData,
+        local_player_id: PlayerId,
+        nations: NationCatalog,
+        rules: MatchRules,
+        slots: &[PlayerSlotConfig],
+    ) -> Self {
         let active_slots: Vec<&PlayerSlotConfig> =
             slots.iter().filter(|s| s.active).take(MAX_PLAYERS).collect();
         let local_nation = active_slots
             .iter()
             .find(|s| s.id == local_player_id)
             .map_or(NationId::Germany, |s| s.nation);
-        let mut world = Self::empty(
+        let mut world = Self::empty_with_catalog(
             map,
             local_nation,
-            deu_cfg.clone(),
-            rus_cfg.clone(),
+            [NationId::Germany, NationId::Russia],
+            nations.clone(),
             rules.seed,
             false,
             false,
@@ -11845,7 +12010,17 @@ impl SimWorld {
         let margin = (map.size_m * 0.08).clamp(50.0, 180.0);
         let radius = map.size_m * 0.35;
 
-        // Compute well-separated perimeter homebases for 2, 3, or 4 players.
+        // Compute well-separated perimeter homebases for 2..=6 players.
+        // For 3+ players, teammates are grouped together on the same angular sector
+        // facing opposing teams (reduces to symmetric ring for FFA where each team has 1 player).
+        let mut unique_teams: Vec<u8> = active_slots
+            .iter()
+            .map(|s| s.team.min((MAX_PLAYERS - 1) as u8))
+            .collect();
+        unique_teams.sort_unstable();
+        unique_teams.dedup();
+        let n_teams = unique_teams.len().max(1);
+
         let mut anchors: Vec<[f32; 2]> = Vec::with_capacity(n_players);
         let mut homebases: Vec<HomebaseSite> = Vec::with_capacity(n_players);
         for (idx, slot) in active_slots.iter().enumerate() {
@@ -11862,8 +12037,25 @@ impl SimWorld {
                     find_best_spawn_clearing(map, &world.nav, raw, [0.0, 0.0], 0.0, 0.0, 130.0)
                 }
             } else {
-                // 3-player equilateral triangle or 4-player symmetric ring.
-                let ang = -PI * 0.75 + (idx as f32 / n_players as f32) * 2.0 * PI;
+                let slot_team = slot.team.min((MAX_PLAYERS - 1) as u8);
+                let team_rank = unique_teams.iter().position(|&t| t == slot_team).unwrap_or(0);
+                let sector = 2.0 * PI / n_teams as f32;
+                let base_ang = -PI * 0.75 + team_rank as f32 * sector;
+                let members: Vec<usize> = active_slots
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, s)| s.team.min((MAX_PLAYERS - 1) as u8) == slot_team)
+                    .map(|(i, _)| i)
+                    .collect();
+                let k = members.len().max(1);
+                let member_idx = members.iter().position(|&i| i == idx).unwrap_or(0);
+                let span = (sector * 0.68).min(0.56 * PI);
+                let offset = if k == 1 {
+                    0.0
+                } else {
+                    -span * 0.5 + (member_idx as f32 / (k - 1) as f32) * span
+                };
+                let ang = base_ang + offset;
                 let raw = [
                     (mid[0] + ang.cos() * radius).clamp(margin, map.size_m - margin),
                     (mid[1] + ang.sin() * radius).clamp(margin, map.size_m - margin),
@@ -11962,28 +12154,57 @@ impl SimWorld {
                     ]
                 };
                 let z_pos = world.safe_spawn_xz(map, raw, false);
+                let (init_owner_team, init_owner_player, init_owner_nation, init_strength, init_prog) =
+                    if rules.mission_mode == MissionMode::Defense {
+                        let def_slot = active_slots
+                            .iter()
+                            .find(|s| s.team.min((MAX_PLAYERS - 1) as u8) == 0);
+                        (
+                            Some(0),
+                            def_slot.map(|s| s.id),
+                            def_slot.map(|s| s.nation),
+                            1.0,
+                            1.0,
+                        )
+                    } else if rules.mission_mode == MissionMode::Assault {
+                        let def_team = unique_teams.iter().copied().find(|&t| t != 0);
+                        let def_slot = def_team.and_then(|dt| {
+                            active_slots
+                                .iter()
+                                .find(|s| s.team.min((MAX_PLAYERS - 1) as u8) == dt)
+                        });
+                        (
+                            def_team,
+                            def_slot.map(|s| s.id),
+                            def_slot.map(|s| s.nation),
+                            if def_team.is_some() { 1.0 } else { 0.0 },
+                            if def_team.is_some() { -1.0 } else { 0.0 },
+                        )
+                    } else {
+                        (None, None, None, 0.0, 0.0)
+                    };
                 world.zones.push(CaptureZone {
                     id: CaptureZoneId((zi + 1) as u32),
                     name: zone_names[zi].to_string(),
                     center: z_pos,
                     radius_m: 76.0,
-                    owner: None,
+                    owner: init_owner_nation,
                     contested: false,
-                    capture_progress: 0.0,
-                    owner_team: None,
-                    owner_player: None,
-                    capturing_team: None,
-                    capture_strength: 0.0,
+                    capture_progress: init_prog,
+                    owner_team: init_owner_team,
+                    owner_player: init_owner_player,
+                    capturing_team: init_owner_team,
+                    capture_strength: init_strength,
                 });
             }
+        }
+        if rules.mission_mode == MissionMode::Defense {
+            world.defense_wave_spawned = true;
         }
 
         // Spawn each active player's units with strict ownership `owner = slot.id`.
         for (idx, slot) in active_slots.iter().enumerate() {
-            let cfg = match slot.nation {
-                NationId::Germany => &deu_cfg,
-                NationId::Russia => &rus_cfg,
-            };
+            let cfg = nations.get(slot.nation);
             let roster = if rules.allow_custom_rosters && slot.roster.combat_unit_count(cfg) > 0 {
                 slot.roster.clone()
             } else {
@@ -12254,10 +12475,7 @@ impl SimWorld {
                 let Some(ps) = self.player_state(sender).cloned() else {
                     return;
                 };
-                let cfg = match ps.nation {
-                    NationId::Germany => &self.deu_cfg,
-                    NationId::Russia => &self.rus_cfg,
-                };
+                let cfg = self.nation_cfg(ps.nation);
                 let Some(arch) = cfg.units.iter().find(|a| &a.id == archetype_id).cloned() else {
                     return;
                 };
@@ -12609,10 +12827,7 @@ impl SimWorld {
 
         let mut rebuilt = Vec::with_capacity(snap.units.len());
         for nu in snap.units {
-            let cfg = match nu.nation {
-                NationId::Germany => &self.deu_cfg,
-                NationId::Russia => &self.rus_cfg,
-            };
+            let cfg = self.nation_cfg(nu.nation);
             let Some(arch) = cfg
                 .units
                 .iter()
@@ -12721,8 +12936,8 @@ impl SimWorld {
 #[inline]
 pub(crate) fn default_owner_for_nation(nation: NationId) -> PlayerId {
     match nation {
-        NationId::Germany => PlayerId(0),
-        NationId::Russia => PlayerId(1),
+        NationId::Germany | NationId::France | NationId::Britain => PlayerId(0),
+        NationId::Russia | NationId::China => PlayerId(1),
     }
 }
 
@@ -12900,7 +13115,9 @@ fn classify_primary_projectile(arch: &UnitArchetype) -> ProjectileKind {
         ProjectileKind::AaTracer
     } else if arch.role.is_infantry() {
         ProjectileKind::SmallArms
-    } else if arch.role == UnitRole::MainBattleTank {
+    } else if arch.role == UnitRole::MainBattleTank
+        || (arch.role == UnitRole::Recon && arch.penetration_mm >= 300.0)
+    {
         ProjectileKind::Apfsds
     } else {
         ProjectileKind::Autocannon
@@ -12944,6 +13161,45 @@ pub(crate) fn format_callsign(nation: NationId, role: UnitRole, idx: usize) -> S
         (NationId::Russia, UnitRole::TransportHelicopter) => format!("Mi8-{}", 85 + idx),
         (NationId::Russia, UnitRole::StrikeAircraft) => format!("Su25-{}", 91 + idx),
         (NationId::Russia, UnitRole::InterceptorAircraft) => format!("Su27-{}", 95 + idx),
+        (NationId::China, UnitRole::MainBattleTank) => format!("ZTZ99-{}", 11 + idx),
+        (NationId::China, UnitRole::InfantryFightingVehicle) => format!("ZBD04-{}", 21 + idx),
+        (NationId::China, UnitRole::LineInfantry) => format!("PLA-{}", 21 + idx),
+        (NationId::China, UnitRole::Recon) => format!("ZBL08-{}", 31 + idx),
+        (NationId::China, UnitRole::SelfPropelledArtillery) => format!("PLZ05-{}", 41 + idx),
+        (NationId::China, UnitRole::AirDefense) => format!("PGZ09-{}", 51 + idx),
+        (NationId::China, UnitRole::AtgmTeam) => format!("AFT10-{}", 61 + idx),
+        (NationId::China, UnitRole::Logistics) => format!("SX21-{}", 71 + idx),
+        (NationId::China, UnitRole::BridgeLayer) => format!("GQL11-{}", 75 + idx),
+        (NationId::China, UnitRole::AttackHelicopter) => format!("WZ10-{}", 81 + idx),
+        (NationId::China, UnitRole::TransportHelicopter) => format!("Z8-{}", 85 + idx),
+        (NationId::China, UnitRole::StrikeAircraft) => format!("JH7-{}", 91 + idx),
+        (NationId::China, UnitRole::InterceptorAircraft) => format!("J10C-{}", 95 + idx),
+        (NationId::France, UnitRole::MainBattleTank) => format!("Leclerc-{}", 11 + idx),
+        (NationId::France, UnitRole::InfantryFightingVehicle) => format!("VBCI-{}", 21 + idx),
+        (NationId::France, UnitRole::LineInfantry) => format!("Chass-{}", 21 + idx),
+        (NationId::France, UnitRole::Recon) => format!("AMX10-{}", 31 + idx),
+        (NationId::France, UnitRole::SelfPropelledArtillery) => format!("CAESAR-{}", 41 + idx),
+        (NationId::France, UnitRole::AirDefense) => format!("Crotale-{}", 51 + idx),
+        (NationId::France, UnitRole::AtgmTeam) => format!("Meph-{}", 61 + idx),
+        (NationId::France, UnitRole::Logistics) => format!("TRM-{}", 71 + idx),
+        (NationId::France, UnitRole::BridgeLayer) => format!("SPRAT-{}", 75 + idx),
+        (NationId::France, UnitRole::AttackHelicopter) => format!("Tigre-{}", 81 + idx),
+        (NationId::France, UnitRole::TransportHelicopter) => format!("Caracal-{}", 85 + idx),
+        (NationId::France, UnitRole::StrikeAircraft) => format!("M2000-{}", 91 + idx),
+        (NationId::France, UnitRole::InterceptorAircraft) => format!("Rafale-{}", 95 + idx),
+        (NationId::Britain, UnitRole::MainBattleTank) => format!("Chally-{}", 11 + idx),
+        (NationId::Britain, UnitRole::InfantryFightingVehicle) => format!("Warrior-{}", 21 + idx),
+        (NationId::Britain, UnitRole::LineInfantry) => format!("Rifles-{}", 21 + idx),
+        (NationId::Britain, UnitRole::Recon) => format!("Scim-{}", 31 + idx),
+        (NationId::Britain, UnitRole::SelfPropelledArtillery) => format!("AS90-{}", 41 + idx),
+        (NationId::Britain, UnitRole::AirDefense) => format!("Stormer-{}", 51 + idx),
+        (NationId::Britain, UnitRole::AtgmTeam) => format!("Striker-{}", 61 + idx),
+        (NationId::Britain, UnitRole::Logistics) => format!("MANSV-{}", 71 + idx),
+        (NationId::Britain, UnitRole::BridgeLayer) => format!("Titan-{}", 75 + idx),
+        (NationId::Britain, UnitRole::AttackHelicopter) => format!("Apache-{}", 81 + idx),
+        (NationId::Britain, UnitRole::TransportHelicopter) => format!("Merlin-{}", 85 + idx),
+        (NationId::Britain, UnitRole::StrikeAircraft) => format!("Harrier-{}", 91 + idx),
+        (NationId::Britain, UnitRole::InterceptorAircraft) => format!("Typhoon-{}", 95 + idx),
         _ => format!("{}-{}", nation_code(nation), 51 + idx),
     }
 }
@@ -15837,5 +16093,234 @@ mod tests {
         assert!((cu.hp - hu.hp).abs() < 0.01);
         assert!(dist_xz([cu.pos[0], cu.pos[2]], [hu.pos[0], hu.pos[2]]) < 0.01);
         assert_eq!(cu.order, hu.order);
+    }
+
+    #[test]
+    fn five_nations_sp_cross_matchup_and_4p_ffa() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = NationCatalog::load_from_dir(&base).expect("load all 5 nations");
+        let map = MapData::flat(505, 4096.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+
+        // 1. Cross-nation SP battle: France vs China.
+        let mut sp = SimWorld::new_battle_full(
+            &map,
+            NationId::France,
+            NationId::China,
+            nations.clone(),
+            BattleScale::Small,
+            MissionMode::Conquest,
+            505,
+            None,
+        );
+        assert_eq!(sp.side_nations, [NationId::France, NationId::China]);
+        assert!(sp.units.iter().any(|u| u.alive && u.nation == NationId::France));
+        assert!(sp.units.iter().any(|u| u.alive && u.nation == NationId::China));
+        for _ in 0..60 {
+            sp.step(1.0 / 30.0, &map, &grid);
+        }
+
+        // AMX-10RC (wheeled 105mm recon cannon) must fire APFSDS, not autocannon.
+        let amx = nations
+            .get(NationId::France)
+            .units
+            .iter()
+            .find(|u| u.id == "fra_amx10rc")
+            .expect("fra_amx10rc");
+        assert_eq!(classify_primary_projectile(amx), ProjectileKind::Apfsds);
+
+        // Britain Challenger 2 must be the toughest MBT.
+        let ch2 = nations
+            .get(NationId::Britain)
+            .units
+            .iter()
+            .find(|u| u.id == "gbr_challenger2")
+            .expect("gbr_challenger2");
+        assert!(ch2.hp >= 115.0, "Challenger 2 HP: {}", ch2.hp);
+        assert!(
+            ch2.armor.front_mm >= 900.0,
+            "Challenger 2 front armor: {}",
+            ch2.armor.front_mm
+        );
+
+        // 2. 4-player FFA: DEU vs CHN vs FRA vs GBR.
+        let rules = MatchRules {
+            scale: BattleScale::Tiny,
+            mission_mode: MissionMode::Conquest,
+            ..MatchRules::default()
+        };
+        let ffa_nations = [
+            NationId::Germany,
+            NationId::China,
+            NationId::France,
+            NationId::Britain,
+        ];
+        let mut slots = Vec::new();
+        for (i, &nat) in ffa_nations.iter().enumerate() {
+            let mut s = PlayerSlotConfig::empty(PlayerId(i as u8), nat, i as u8);
+            s.active = true;
+            s.is_ai = i > 0;
+            s.name = format!("P{}-{}", i + 1, nat.short_code());
+            let pr = crate::roster::builtin_presets_for(
+                nations.get(nat),
+                rules.scale,
+                rules.mission_mode,
+            )
+            .into_iter()
+            .next()
+            .expect("preset");
+            s.roster = pr.roster;
+            s.roster_name = pr.name;
+            slots.push(s);
+        }
+        let mut ffa = SimWorld::new_multiplayer_battle_full(
+            &map,
+            PlayerId(0),
+            nations,
+            rules,
+            &slots,
+        );
+        for &nat in &ffa_nations {
+            assert!(
+                ffa.units.iter().any(|u| u.alive && u.nation == nat),
+                "Expected spawned units for {nat:?} in 4p FFA"
+            );
+        }
+        for _ in 0..60 {
+            ffa.step(1.0 / 30.0, &map, &grid);
+        }
+    }
+
+    #[test]
+    fn six_slot_3v3_3v1_and_defense_multi_faction() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = NationCatalog::load_from_dir(&base).expect("load all 5 nations");
+        let map = MapData::flat(606, 4096.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+
+        let make_slot = |idx: u8, nat: NationId, team: u8, mode: MissionMode, scale: BattleScale| {
+            let mut s = PlayerSlotConfig::empty(PlayerId(idx), nat, team);
+            s.active = true;
+            s.is_ai = idx > 0;
+            s.name = format!("P{}", idx + 1);
+            let pr = crate::roster::builtin_presets_for(nations.get(nat), scale, mode)
+                .into_iter()
+                .next()
+                .expect("preset");
+            s.roster = pr.roster;
+            s.roster_name = pr.name;
+            s
+        };
+
+        // 1. 3v3: DEU + FRA + GBR (Team 0) vs RUS + CHN + RUS (Team 1).
+        let rules_3v3 = MatchRules {
+            scale: BattleScale::Tiny,
+            mission_mode: MissionMode::Conquest,
+            fog_of_war: true,
+            ..MatchRules::default()
+        };
+        let slots_3v3 = [
+            make_slot(0, NationId::Germany, 0, rules_3v3.mission_mode, rules_3v3.scale),
+            make_slot(1, NationId::France, 0, rules_3v3.mission_mode, rules_3v3.scale),
+            make_slot(2, NationId::Britain, 0, rules_3v3.mission_mode, rules_3v3.scale),
+            make_slot(3, NationId::Russia, 1, rules_3v3.mission_mode, rules_3v3.scale),
+            make_slot(4, NationId::China, 1, rules_3v3.mission_mode, rules_3v3.scale),
+            make_slot(5, NationId::Russia, 1, rules_3v3.mission_mode, rules_3v3.scale),
+        ];
+        let mut w3v3 = SimWorld::new_multiplayer_battle_full(
+            &map,
+            PlayerId(0),
+            nations.clone(),
+            rules_3v3,
+            &slots_3v3,
+        );
+        assert_eq!(w3v3.players.len(), 6);
+        for i in 0u8..6 {
+            assert!(
+                w3v3.units.iter().any(|u| u.alive && u.owner == PlayerId(i)),
+                "Expected units for slot P{}",
+                i + 1
+            );
+        }
+        // Teammates on Team 0 must be allies & grouped closer to each other than to Team 1.
+        assert!(w3v3.are_allies(PlayerId(0), PlayerId(1)));
+        assert!(w3v3.are_allies(PlayerId(0), PlayerId(2)));
+        assert!(w3v3.are_enemies(PlayerId(0), PlayerId(3)));
+        let hb0 = w3v3.players[0].homebase.center;
+        let hb1 = w3v3.players[1].homebase.center;
+        let hb4 = w3v3.players[4].homebase.center;
+        assert!(
+            dist_xz(hb0, hb1) < dist_xz(hb0, hb4),
+            "Teammates hb0-hb1 ({:.0}) should spawn closer than opposing hb0-hb4 ({:.0})",
+            dist_xz(hb0, hb1),
+            dist_xz(hb0, hb4)
+        );
+        for i in 0..6 {
+            for j in (i + 1)..6 {
+                assert!(
+                    dist_xz(w3v3.players[i].homebase.center, w3v3.players[j].homebase.center) > 200.0,
+                    "Homebases P{} and P{} must remain separated",
+                    i + 1,
+                    j + 1
+                );
+            }
+        }
+        // Verify zero friendly fire between P0 and ally P2.
+        let u0 = w3v3.units.iter().find(|u| u.alive && u.owner == PlayerId(0)).unwrap().id;
+        let u2 = w3v3.units.iter().find(|u| u.alive && u.owner == PlayerId(2)).unwrap().id;
+        let u2_hp = w3v3.find_unit(u2).unwrap().hp;
+        if let Some(a) = w3v3.find_unit_mut(u0) {
+            a.pos = [1600.0, 10.0, 1600.0];
+        }
+        if let Some(b) = w3v3.find_unit_mut(u2) {
+            b.pos = [1660.0, 10.0, 1600.0];
+        }
+        w3v3.apply_player_command(
+            &map,
+            &grid,
+            PlayerId(0),
+            &PlayerCommand::AttackTarget {
+                unit_ids: vec![u0],
+                target_id: u2,
+            },
+        );
+        for _ in 0..45 {
+            w3v3.step(1.0 / 30.0, &map, &grid);
+        }
+        assert!(
+            (w3v3.find_unit(u2).unwrap().hp - u2_hp).abs() < 0.01,
+            "Allies in 3v3 must never deal friendly fire"
+        );
+
+        // 2. 1v3 Defense: GBR solo (Team 0) vs RUS + CHN + FRA (Team 1).
+        let rules_def = MatchRules {
+            scale: BattleScale::Tiny,
+            mission_mode: MissionMode::Defense,
+            enable_bp_economy: false,
+            ..MatchRules::default()
+        };
+        let slots_def = [
+            make_slot(0, NationId::Britain, 0, rules_def.mission_mode, rules_def.scale),
+            make_slot(1, NationId::Russia, 1, rules_def.mission_mode, rules_def.scale),
+            make_slot(2, NationId::China, 1, rules_def.mission_mode, rules_def.scale),
+            make_slot(3, NationId::France, 1, rules_def.mission_mode, rules_def.scale),
+        ];
+        let mut wdef = SimWorld::new_multiplayer_battle_full(
+            &map,
+            PlayerId(0),
+            nations,
+            rules_def,
+            &slots_def,
+        );
+        assert!(wdef.defense_wave_spawned);
+        assert!(wdef.prep_time_remaining > 0.0);
+        assert!(
+            wdef.zones.iter().all(|z| z.owner_team == Some(0)),
+            "In 1v3 Defense, Team 0 must start owning all capture zones"
+        );
+        for _ in 0..45 {
+            wdef.step(1.0 / 30.0, &map, &grid);
+        }
+        assert_eq!(wdef.outcome, BattleOutcome::Ongoing);
     }
 }

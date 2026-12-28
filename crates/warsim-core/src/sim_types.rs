@@ -3,7 +3,7 @@ use crate::nation::{NationId, UnitArchetype};
 use crate::roster::TeamRoster;
 use serde::{Deserialize, Serialize};
 
-pub const MAX_PLAYERS: usize = 4;
+pub const MAX_PLAYERS: usize = 6;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct PlayerId(pub u8);
@@ -13,6 +13,8 @@ pub const PLAYER_ACCENT_COLORS: [[f32; 3]; MAX_PLAYERS] = [
     [0.90, 0.25, 0.24], // P1: Crimson Red
     [0.24, 0.74, 0.96], // P2: Tactical Cyan-Blue
     [0.28, 0.84, 0.48], // P3: Emerald Green
+    [0.76, 0.44, 0.96], // P4: Violet
+    [0.98, 0.56, 0.18], // P5: Amber-Orange
 ];
 
 #[inline]
@@ -1266,6 +1268,8 @@ pub struct BattleStats {
 /// Borrowed UI snapshot decoupling `warsim-app` HUD code from `SimWorld` internals.
 pub struct SimHudView<'a> {
     pub player_nation: NationId,
+    pub enemy_nation: NationId,
+    pub side_nations: [NationId; 2],
     pub sim_time_sec: f32,
     pub match_duration_sec: f32,
     pub vp_deu: f32,

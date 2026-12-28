@@ -13,13 +13,92 @@ pub enum Era {
 pub enum NationId {
     Germany,
     Russia,
+    China,
+    France,
+    Britain,
+}
+
+impl NationId {
+    pub const COUNT: usize = 5;
+
+    pub fn all() -> &'static [NationId] {
+        &[
+            Self::Germany,
+            Self::Russia,
+            Self::China,
+            Self::France,
+            Self::Britain,
+        ]
+    }
+
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Germany => 0,
+            Self::Russia => 1,
+            Self::China => 2,
+            Self::France => 3,
+            Self::Britain => 4,
+        }
+    }
+
+    pub const fn short_code(self) -> &'static str {
+        match self {
+            Self::Germany => "DEU",
+            Self::Russia => "RUS",
+            Self::China => "CHN",
+            Self::France => "FRA",
+            Self::Britain => "GBR",
+        }
+    }
+
+    pub const fn label_de(self) -> &'static str {
+        match self {
+            Self::Germany => "Deutschland",
+            Self::Russia => "Russland",
+            Self::China => "China",
+            Self::France => "Frankreich",
+            Self::Britain => "Großbritannien",
+        }
+    }
+
+    pub const fn ron_filename(self) -> &'static str {
+        match self {
+            Self::Germany => "germany.ron",
+            Self::Russia => "russia.ron",
+            Self::China => "china.ron",
+            Self::France => "france.ron",
+            Self::Britain => "britain.ron",
+        }
+    }
+
+    pub const fn default_rival(self) -> NationId {
+        match self {
+            Self::Germany => Self::Russia,
+            Self::Russia => Self::Germany,
+            Self::China => Self::Britain,
+            Self::France => Self::Russia,
+            Self::Britain => Self::China,
+        }
+    }
+}
+
+/// Vector flag pattern used in tactical badges and menus (no NATO APP-6 symbols).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum FlagPattern {
+    #[default]
+    HorizontalTricolor,
+    VerticalTricolor,
+    ChinaFiveStars,
+    UnionJack,
 }
 
 /// Country-specific tactical marker styling (no NATO APP-6 symbols).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CountryBadgeStyle {
-    /// Three horizontal or vertical national flag colors in sRGB `[0..1]`.
+    /// Three primary national flag colors in sRGB `[0..1]`.
     pub flag_colors: [[f32; 3]; 3],
+    #[serde(default)]
+    pub flag_pattern: FlagPattern,
     /// Primary vehicle hull base color / camouflage tone.
     pub primary_camo: [f32; 3],
     /// Secondary camouflage tone.
@@ -246,6 +325,59 @@ pub struct NationConfig {
     pub units: Vec<UnitArchetype>,
 }
 
+#[derive(Clone, Debug)]
+pub struct NationCatalog {
+    configs: [NationConfig; NationId::COUNT],
+}
+
+impl NationCatalog {
+    pub fn load_from_dir(dir: impl AsRef<Path>) -> Result<Self, String> {
+        let base = dir.as_ref();
+        let deu = load_nation_from_file(base.join(NationId::Germany.ron_filename()))?;
+        let rus = load_nation_from_file(base.join(NationId::Russia.ron_filename()))?;
+        let chn = load_nation_from_file(base.join(NationId::China.ron_filename()))?;
+        let fra = load_nation_from_file(base.join(NationId::France.ron_filename()))?;
+        let gbr = load_nation_from_file(base.join(NationId::Britain.ron_filename()))?;
+        Ok(Self {
+            configs: [deu, rus, chn, fra, gbr],
+        })
+    }
+
+    pub fn get(&self, id: NationId) -> &NationConfig {
+        &self.configs[id.index()]
+    }
+
+    pub fn all(&self) -> &[NationConfig; NationId::COUNT] {
+        &self.configs
+    }
+
+    /// Backwards-compatible constructor for legacy 2-nation tests & callers.
+    /// Loads `china.ron`, `france.ron`, and `britain.ron` when present on disk.
+    pub fn from_pair(deu: NationConfig, rus: NationConfig) -> Self {
+        let load_extra = |id: NationId, fallback_base: &NationConfig| -> NationConfig {
+            for prefix in ["data/nations", "../../data/nations"] {
+                let p = Path::new(prefix).join(id.ron_filename());
+                if p.exists()
+                    && let Ok(cfg) = load_nation_from_file(&p)
+                {
+                    return cfg;
+                }
+            }
+            let mut c = fallback_base.clone();
+            c.id = id;
+            c.short_code = id.short_code().to_string();
+            c.display_name = id.label_de().to_string();
+            c
+        };
+        let chn = load_extra(NationId::China, &rus);
+        let fra = load_extra(NationId::France, &deu);
+        let gbr = load_extra(NationId::Britain, &deu);
+        Self {
+            configs: [deu, rus, chn, fra, gbr],
+        }
+    }
+}
+
 pub fn load_nation_from_str(text: &str) -> Result<NationConfig, ron::error::SpannedError> {
     ron::from_str(text)
 }
@@ -262,17 +394,46 @@ mod tests {
     use super::*;
 
     #[test]
-    fn load_germany_and_russia_ron() {
+    fn load_all_five_nations_ron() {
         let base = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
-        let de = load_nation_from_file(base.join("germany.ron")).expect("germany.ron must load");
-        let ru = load_nation_from_file(base.join("russia.ron")).expect("russia.ron must load");
+        let cat = NationCatalog::load_from_dir(&base).expect("all 5 nation configs must load");
 
-        assert_eq!(de.id, NationId::Germany);
-        assert_eq!(de.short_code, "DEU");
-        assert!(!de.units.is_empty());
+        let required_roles = [
+            UnitRole::MainBattleTank,
+            UnitRole::InfantryFightingVehicle,
+            UnitRole::LineInfantry,
+            UnitRole::Recon,
+            UnitRole::SelfPropelledArtillery,
+            UnitRole::AirDefense,
+            UnitRole::AtgmTeam,
+            UnitRole::Logistics,
+            UnitRole::AttackHelicopter,
+            UnitRole::StrikeAircraft,
+            UnitRole::BridgeLayer,
+            UnitRole::TransportHelicopter,
+            UnitRole::InterceptorAircraft,
+        ];
 
-        assert_eq!(ru.id, NationId::Russia);
-        assert_eq!(ru.short_code, "RUS");
-        assert!(!ru.units.is_empty());
+        for &nid in NationId::all() {
+            let cfg = cat.get(nid);
+            assert_eq!(cfg.id, nid);
+            assert_eq!(cfg.short_code, nid.short_code());
+            assert_eq!(cfg.units.len(), 13, "{} should define 13 units", nid.short_code());
+            for role in required_roles {
+                assert!(
+                    cfg.units.iter().any(|u| u.role == role),
+                    "{} missing role {:?}",
+                    nid.short_code(),
+                    role
+                );
+            }
+        }
+        assert_eq!(cat.get(NationId::China).badge.flag_pattern, FlagPattern::ChinaFiveStars);
+        assert_eq!(cat.get(NationId::France).badge.flag_pattern, FlagPattern::VerticalTricolor);
+        assert_eq!(cat.get(NationId::Britain).badge.flag_pattern, FlagPattern::UnionJack);
+        assert!(cat.get(NationId::Britain).units.iter().find(|u| u.id == "gbr_challenger2").unwrap().cost_cp
+            > cat.get(NationId::Russia).units.iter().find(|u| u.id == "rus_t90a").unwrap().cost_cp);
+        assert!(cat.get(NationId::France).units.iter().find(|u| u.id == "fra_leclerc").unwrap().reload_sec
+            < cat.get(NationId::Germany).units.iter().find(|u| u.id == "deu_leopard_2a6").unwrap().reload_sec);
     }
 }

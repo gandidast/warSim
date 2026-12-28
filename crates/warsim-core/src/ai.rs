@@ -1,6 +1,6 @@
 use crate::map::{MapData, TerrainKind};
 use crate::nation::{NationId, UnitRole};
-use crate::sim::{SimWorld, default_owner_for_nation, dist_xz, enemy_of, format_callsign, nearest_point, order_target_dist, yaw_from_dir};
+use crate::sim::{SimWorld, dist_xz, format_callsign, nearest_point, order_target_dist, yaw_from_dir};
 use crate::sim_types::{
     AiDifficulty, BattleScale, FireRule, FormationKind, JetMission, OrderMoveMode,
     Platoon, PlayerId, ReconDrone, TechUpgradeId, UnitId, UnitOrder, sample_walkable_y,
@@ -113,7 +113,7 @@ impl SimWorld {
                 if is_mp {
                     self.are_enemies(pid, u.owner) && self.is_unit_visible_to(u, pid)
                 } else {
-                    u.nation == enemy_of(nation) && u.is_spotted_for(nation, player_nation)
+                    u.nation == self.enemy_nation_of(nation) && u.is_spotted_for(nation, player_nation)
                 }
             })
             .map(|u| SpottedEnemy {
@@ -272,9 +272,12 @@ impl SimWorld {
         } else {
             self.homebase_for(nation)
                 .map(|h| h.center)
-                .unwrap_or_else(|| match nation {
-                    NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
-                    NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
+                .unwrap_or_else(|| {
+                    if self.side_idx(nation) == 0 {
+                        [map.size_m * 0.14, map.size_m * 0.5]
+                    } else {
+                        [map.size_m * 0.86, map.size_m * 0.5]
+                    }
                 })
         };
         let enemy_anchor = if is_mp {
@@ -294,11 +297,15 @@ impl SimWorld {
                 [map.size_m - home_anchor[0], map.size_m - home_anchor[1]]
             }
         } else {
-            self.homebase_for(enemy_of(nation))
+            let foe_n = self.enemy_nation_of(nation);
+            self.homebase_for(foe_n)
                 .map(|h| h.center)
-                .unwrap_or_else(|| match enemy_of(nation) {
-                    NationId::Germany => [map.size_m * 0.14, map.size_m * 0.5],
-                    NationId::Russia => [map.size_m * 0.86, map.size_m * 0.5],
+                .unwrap_or_else(|| {
+                    if self.side_idx(foe_n) == 0 {
+                        [map.size_m * 0.14, map.size_m * 0.5]
+                    } else {
+                        [map.size_m * 0.86, map.size_m * 0.5]
+                    }
                 })
         };
         let friendly_center = if fc_n > 0 {
@@ -312,7 +319,7 @@ impl SimWorld {
             let len = (dx * dx + dz * dz).sqrt();
             if len > 1.0 {
                 [dx / len, dz / len]
-            } else if nation == NationId::Germany {
+            } else if self.side_idx(nation) == 0 {
                 [1.0, 0.0]
             } else {
                 [-1.0, 0.0]
@@ -545,7 +552,7 @@ impl SimWorld {
         let skip_econ_for_prep = if is_mp {
             self.prep_time_remaining > 0.0 && my_team != 0
         } else {
-            self.prep_time_remaining > 0.0 && nation == enemy_of(player_nation)
+            self.prep_time_remaining > 0.0 && nation == self.enemy_nation_of(player_nation)
         };
         if !skip_econ_for_prep {
             self.run_ai_economy(
@@ -1435,9 +1442,10 @@ impl SimWorld {
                 let last_strike = if is_mp {
                     self.player_state(pid).map_or(-60.0, |p| p.last_ai_airstrike)
                 } else {
-                    match nation {
-                        NationId::Germany => self.last_ai_airstrike_deu,
-                        NationId::Russia => self.last_ai_airstrike_rus,
+                    if self.side_idx(nation) == 0 {
+                        self.last_ai_airstrike_deu
+                    } else {
+                        self.last_ai_airstrike_rus
                     }
                 };
                 if charges > 0
@@ -1475,9 +1483,10 @@ impl SimWorld {
         let last_econ = if is_mp {
             self.player_state(pid).map_or(-60.0, |p| p.last_ai_econ)
         } else {
-            match nation {
-                NationId::Germany => self.last_ai_econ_deu,
-                NationId::Russia => self.last_ai_econ_rus,
+            if self.side_idx(nation) == 0 {
+                self.last_ai_econ_deu
+            } else {
+                self.last_ai_econ_rus
             }
         };
         if self.sim_time_sec < last_econ + econ_cd {
@@ -1617,9 +1626,10 @@ impl SimWorld {
         let last_strike = if is_mp {
             self.player_state(pid).map_or(-60.0, |p| p.last_ai_airstrike)
         } else {
-            match nation {
-                NationId::Germany => self.last_ai_airstrike_deu,
-                NationId::Russia => self.last_ai_airstrike_rus,
+            if self.side_idx(nation) == 0 {
+                self.last_ai_airstrike_deu
+            } else {
+                self.last_ai_airstrike_rus
             }
         };
         if diff.uses_airstrikes()
@@ -1884,10 +1894,7 @@ impl SimWorld {
     }
 
     fn cfg_for(&self, nation: NationId) -> &crate::nation::NationConfig {
-        match nation {
-            NationId::Germany => &self.deu_cfg,
-            NationId::Russia => &self.rus_cfg,
-        }
+        self.nation_cfg(nation)
     }
 
     fn ai_mark_econ(&mut self, pid: PlayerId, nation: NationId) {
@@ -1896,11 +1903,10 @@ impl SimWorld {
             if let Some(ps) = self.player_state_mut(pid) {
                 ps.last_ai_econ = now;
             }
+        } else if self.side_idx(nation) == 0 {
+            self.last_ai_econ_deu = now;
         } else {
-            match nation {
-                NationId::Germany => self.last_ai_econ_deu = now,
-                NationId::Russia => self.last_ai_econ_rus = now,
-            }
+            self.last_ai_econ_rus = now;
         }
     }
 
@@ -1910,11 +1916,10 @@ impl SimWorld {
             if let Some(ps) = self.player_state_mut(pid) {
                 ps.last_ai_airstrike = now;
             }
+        } else if self.side_idx(nation) == 0 {
+            self.last_ai_airstrike_deu = now;
         } else {
-            match nation {
-                NationId::Germany => self.last_ai_airstrike_deu = now,
-                NationId::Russia => self.last_ai_airstrike_rus = now,
-            }
+            self.last_ai_airstrike_rus = now;
         }
     }
 
@@ -2228,9 +2233,7 @@ fn detect_enemy_armor_blob(remembered: &[EnemyMemory]) -> Option<[f32; 2]> {
 }
 
 #[allow(dead_code)]
-fn _keep_default_owner_used(n: NationId) -> PlayerId {
-    default_owner_for_nation(n)
-}
+fn _keep_default_owner_used(_n: NationId) {}
 
 #[cfg(test)]
 mod tests {

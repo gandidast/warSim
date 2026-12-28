@@ -9,7 +9,7 @@ pub use host::{HostEvent, LanHost};
 pub use protocol::{
     ClientToHost, DEFAULT_GAME_PORT, DiscoveredLobby, HostToClient, LAN_DISCOVERY_PORT, LanBeacon,
     LobbyChatMsg, LobbyState, MAX_FRAME_BYTES, PROTOCOL_VERSION, compress_snapshot,
-    decompress_snapshot, read_frame, write_frame,
+    decompress_snapshot, read_frame, read_frame_interruptible, write_frame,
 };
 
 #[cfg(test)]
@@ -248,5 +248,102 @@ mod tests {
             s2.units.iter().find(|u| u.id == u2).unwrap().order,
             UnitOrder::MoveTo { .. }
         ));
+    }
+
+    #[test]
+    fn lan_client_rapid_drop_and_async_connect_never_deadlock() {
+        let host = LanHost::start("DropTest".to_string(), "Host".to_string(), 0, false).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.local_port());
+
+        let t0 = Instant::now();
+        for i in 0..8 {
+            let cli = LanClient::connect(addr, format!("Rapid-{i}")).unwrap();
+            let _ = wait_for(Duration::from_secs(2), || {
+                cli.drain_events().into_iter().find_map(|ev| match ev {
+                    ClientEvent::Connected { assigned_slot, .. } => Some(assigned_slot),
+                    _ => None,
+                })
+            });
+            drop(cli);
+        }
+        assert!(
+            t0.elapsed() < Duration::from_secs(3),
+            "Rapid LanClient connect/drop took too long: {:?}",
+            t0.elapsed()
+        );
+
+        // Bind an ephemeral port, grab its port, and immediately close it so connect_async fails cleanly.
+        let closed_port = {
+            let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            l.local_addr().unwrap().port()
+        };
+        let closed_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), closed_port);
+        let t1 = Instant::now();
+        let cli_async = LanClient::connect_async(closed_addr, "Ghost".to_string());
+        assert!(
+            t1.elapsed() < Duration::from_millis(200),
+            "connect_async must return immediately without blocking"
+        );
+        let _ = wait_for(Duration::from_secs(5), || {
+            cli_async.drain_events().into_iter().find_map(|ev| match ev {
+                ClientEvent::Disconnected(_) => Some(()),
+                _ => None,
+            })
+        });
+    }
+
+    #[test]
+    fn host_coalesces_stale_snapshots_and_preserves_control_messages() {
+        let deu = load_nation_from_file("../../data/nations/germany.ron").unwrap();
+        let rus = load_nation_from_file("../../data/nations/russia.ron").unwrap();
+        let map = MapData::flat(303, 4096.0, 65, 128, 10.0);
+
+        let host = LanHost::start("Coalesce".to_string(), "Host".to_string(), 0, false).unwrap();
+        let addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), host.local_port());
+        let c1 = LanClient::connect(addr, "Cli".to_string()).unwrap();
+        let _ = wait_for(Duration::from_secs(2), || {
+            c1.drain_events().into_iter().find_map(|ev| match ev {
+                ClientEvent::Connected { .. } => Some(()),
+                _ => None,
+            })
+        });
+
+        let rules = MatchRules {
+            scale: BattleScale::Tiny,
+            ..MatchRules::default()
+        };
+        let mut s0 = PlayerSlotConfig::empty(PlayerId(0), NationId::Germany, 0);
+        s0.active = true;
+        let mut s1 = PlayerSlotConfig::empty(PlayerId(1), NationId::Russia, 1);
+        s1.active = true;
+        let mut world =
+            SimWorld::new_multiplayer_battle(&map, PlayerId(0), deu, rus, rules, &[s0, s1]);
+
+        let mut last_expected_tick = 0u64;
+        for _ in 0..25 {
+            let snap = world.capture_net_snapshot(1.0);
+            last_expected_tick = snap.tick_seq;
+            host.broadcast_snapshot(&snap);
+        }
+        host.end_match("Done".to_string());
+
+        let mut got_end = false;
+        let mut last_seen_tick = 0u64;
+        let _ = wait_for(Duration::from_secs(4), || {
+            for ev in c1.drain_events() {
+                match ev {
+                    ClientEvent::SnapshotReceived(s) => last_seen_tick = s.tick_seq,
+                    ClientEvent::MatchEnded(r) if r == "Done" => got_end = true,
+                    _ => {}
+                }
+            }
+            if got_end && last_seen_tick == last_expected_tick {
+                Some(())
+            } else {
+                None
+            }
+        });
+        assert!(got_end);
+        assert_eq!(last_seen_tick, last_expected_tick);
     }
 }

@@ -14,8 +14,8 @@ pub use map::{
     PlazaSurface, PropInstance, PropKind, RoadSegment, TerrainKind, TreeInstance, TreeKind,
 };
 pub use nation::{
-    ArmorProfile, CountryBadgeStyle, Era, NationConfig, NationId, UnitArchetype, UnitRole,
-    load_nation_from_file, load_nation_from_str,
+    ArmorProfile, CountryBadgeStyle, Era, FlagPattern, NationCatalog, NationConfig, NationId,
+    UnitArchetype, UnitRole, load_nation_from_file, load_nation_from_str,
 };
 pub use net_types::{NetUnit, NetWorldSnapshot, PlayerCommand};
 pub use rng::SimRng;

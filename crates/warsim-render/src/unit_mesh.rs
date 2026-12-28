@@ -3,40 +3,40 @@ use glam::{Quat, Vec3};
 use std::f32::consts::{PI, TAU};
 
 // Material tags encoded in `InstVertex::wind_and_role[0]`.
-const MAT_PAINT: f32 = 0.72;
-const MAT_RUBBER: f32 = 0.90;
-const MAT_METAL: f32 = 0.32;
-const MAT_GLASS: f32 = 0.14;
-const MAT_EMISSIVE: f32 = 2.0;
+pub(crate) const MAT_PAINT: f32 = 0.72;
+pub(crate) const MAT_RUBBER: f32 = 0.90;
+pub(crate) const MAT_METAL: f32 = 0.32;
+pub(crate) const MAT_GLASS: f32 = 0.14;
+pub(crate) const MAT_EMISSIVE: f32 = 2.0;
 
 // Tint roles encoded in `InstVertex::wind_and_role[1]`.
-const ROLE_FIXED: f32 = 0.0;
-const ROLE_PRIMARY: f32 = 1.0;
-const ROLE_SECONDARY: f32 = 2.0;
+pub(crate) const ROLE_FIXED: f32 = 0.0;
+pub(crate) const ROLE_PRIMARY: f32 = 1.0;
+pub(crate) const ROLE_SECONDARY: f32 = 2.0;
 
 // Fixed colors (`role == 0.0`).
-const COL_RUBBER: [f32; 3] = [0.08, 0.08, 0.09];
-const COL_RUBBER_DARK: [f32; 3] = [0.055, 0.055, 0.06];
-const COL_GUNMETAL: [f32; 3] = [0.18, 0.19, 0.21];
-const COL_GUNMETAL_LIGHT: [f32; 3] = [0.27, 0.28, 0.30];
-const COL_GLASS: [f32; 3] = [0.04, 0.07, 0.10];
-const COL_OPTIC_LENS: [f32; 3] = [0.06, 0.17, 0.22];
-const COL_SHTORA_GLOW: [f32; 3] = [1.0, 0.08, 0.05];
-const COL_HEADLIGHT: [f32; 3] = [0.95, 0.90, 0.72];
-const COL_TAILLIGHT: [f32; 3] = [0.85, 0.10, 0.06];
-const COL_SKIN: [f32; 3] = [0.78, 0.62, 0.50];
-const COL_EXHAUST: [f32; 3] = [0.14, 0.12, 0.11];
-const COL_GRILLE: [f32; 3] = [0.09, 0.10, 0.09];
-const COL_WOOD_LOG: [f32; 3] = [0.36, 0.26, 0.17];
-const COL_WHEEL_HUB: [f32; 3] = [0.22, 0.23, 0.22];
+pub(crate) const COL_RUBBER: [f32; 3] = [0.08, 0.08, 0.09];
+pub(crate) const COL_RUBBER_DARK: [f32; 3] = [0.055, 0.055, 0.06];
+pub(crate) const COL_GUNMETAL: [f32; 3] = [0.18, 0.19, 0.21];
+pub(crate) const COL_GUNMETAL_LIGHT: [f32; 3] = [0.27, 0.28, 0.30];
+pub(crate) const COL_GLASS: [f32; 3] = [0.04, 0.07, 0.10];
+pub(crate) const COL_OPTIC_LENS: [f32; 3] = [0.06, 0.17, 0.22];
+pub(crate) const COL_SHTORA_GLOW: [f32; 3] = [1.0, 0.08, 0.05];
+pub(crate) const COL_HEADLIGHT: [f32; 3] = [0.95, 0.90, 0.72];
+pub(crate) const COL_TAILLIGHT: [f32; 3] = [0.85, 0.10, 0.06];
+pub(crate) const COL_SKIN: [f32; 3] = [0.78, 0.62, 0.50];
+pub(crate) const COL_EXHAUST: [f32; 3] = [0.14, 0.12, 0.11];
+pub(crate) const COL_GRILLE: [f32; 3] = [0.09, 0.10, 0.09];
+pub(crate) const COL_WOOD_LOG: [f32; 3] = [0.36, 0.26, 0.17];
+pub(crate) const COL_WHEEL_HUB: [f32; 3] = [0.22, 0.23, 0.22];
 
 // Neutral bright base colors for nation-tinted armor (`role == 1.0` or `2.0`).
-const COL_ARMOR_HI: [f32; 3] = [1.0, 1.0, 0.99];
-const COL_ARMOR: [f32; 3] = [0.96, 0.96, 0.95];
-const COL_ARMOR_MID: [f32; 3] = [0.91, 0.91, 0.90];
-const COL_ARMOR_DARK: [f32; 3] = [0.85, 0.85, 0.85];
-const COL_ACCENT: [f32; 3] = [0.96, 0.95, 0.93];
-const COL_ACCENT_DARK: [f32; 3] = [0.86, 0.86, 0.84];
+pub(crate) const COL_ARMOR_HI: [f32; 3] = [1.0, 1.0, 0.99];
+pub(crate) const COL_ARMOR: [f32; 3] = [0.96, 0.96, 0.95];
+pub(crate) const COL_ARMOR_MID: [f32; 3] = [0.91, 0.91, 0.90];
+pub(crate) const COL_ARMOR_DARK: [f32; 3] = [0.85, 0.85, 0.85];
+pub(crate) const COL_ACCENT: [f32; 3] = [0.96, 0.95, 0.93];
+pub(crate) const COL_ACCENT_DARK: [f32; 3] = [0.86, 0.86, 0.84];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum UnitMeshKind {
@@ -66,6 +66,48 @@ pub enum UnitMeshKind {
     Su27Jet,
     Mtu72Avlb,
     InfantryRus,
+    // China (PLA)
+    Ztz99a,
+    Zbd04a,
+    Zbl08Rec,
+    Plz05,
+    Pgz09,
+    Aft10,
+    Sx2190,
+    Z10Heli,
+    Z8Heli,
+    Jh7Jet,
+    J10cJet,
+    Gql111Avlb,
+    InfantryChn,
+    // France (Armée de Terre)
+    Leclerc,
+    Vbci,
+    Amx10rc,
+    Caesar,
+    CrotaleNg,
+    VabMephisto,
+    Trm10000,
+    TigerHadHeli,
+    CaracalHeli,
+    Mirage2000dJet,
+    RafaleJet,
+    SpratAvlb,
+    InfantryFra,
+    // Great Britain (British Army)
+    Challenger2,
+    Warrior,
+    Scimitar,
+    As90,
+    StormerHvm,
+    Fv102Striker,
+    ManSv,
+    ApacheHeli,
+    MerlinHeli,
+    HarrierJet,
+    TyphoonGbrJet,
+    TitanAvlb,
+    InfantryGbr,
 }
 
 impl UnitMeshKind {
@@ -97,6 +139,45 @@ impl UnitMeshKind {
             "su27_jet" => Self::Su27Jet,
             "mtu72_avlb" => Self::Mtu72Avlb,
             "infantry_rus" => Self::InfantryRus,
+            "ztz99a" => Self::Ztz99a,
+            "zbd04a" => Self::Zbd04a,
+            "zbl08_rec" => Self::Zbl08Rec,
+            "plz05" => Self::Plz05,
+            "pgz09" => Self::Pgz09,
+            "aft10" => Self::Aft10,
+            "sx2190" => Self::Sx2190,
+            "z10_heli" => Self::Z10Heli,
+            "z8_heli" => Self::Z8Heli,
+            "jh7_jet" => Self::Jh7Jet,
+            "j10c_jet" => Self::J10cJet,
+            "gql111_avlb" => Self::Gql111Avlb,
+            "infantry_chn" => Self::InfantryChn,
+            "leclerc" => Self::Leclerc,
+            "vbci" => Self::Vbci,
+            "amx10rc" => Self::Amx10rc,
+            "caesar" => Self::Caesar,
+            "crotale_ng" => Self::CrotaleNg,
+            "vab_mephisto" => Self::VabMephisto,
+            "trm10000" => Self::Trm10000,
+            "tiger_had_heli" => Self::TigerHadHeli,
+            "caracal_heli" => Self::CaracalHeli,
+            "mirage2000d_jet" => Self::Mirage2000dJet,
+            "rafale_jet" => Self::RafaleJet,
+            "sprat_avlb" => Self::SpratAvlb,
+            "infantry_fra" => Self::InfantryFra,
+            "challenger2" => Self::Challenger2,
+            "warrior" => Self::Warrior,
+            "scimitar" => Self::Scimitar,
+            "as90" => Self::As90,
+            "stormer_hvm" => Self::StormerHvm,
+            "fv102_striker" => Self::Fv102Striker,
+            "man_sv" => Self::ManSv,
+            "apache_heli" => Self::ApacheHeli,
+            "merlin_heli" => Self::MerlinHeli,
+            "harrier_jet" => Self::HarrierJet,
+            "typhoon_gbr_jet" => Self::TyphoonGbrJet,
+            "titan_avlb" => Self::TitanAvlb,
+            "infantry_gbr" => Self::InfantryGbr,
             other => match other.trim().to_ascii_lowercase().as_str() {
                 "leopard2" | "leopard_2" | "leopard" => Self::Leopard2,
                 "puma" => Self::Puma,
@@ -157,24 +238,88 @@ impl UnitMeshKind {
             Self::Su27Jet,
             Self::Mtu72Avlb,
             Self::InfantryRus,
+            Self::Ztz99a,
+            Self::Zbd04a,
+            Self::Zbl08Rec,
+            Self::Plz05,
+            Self::Pgz09,
+            Self::Aft10,
+            Self::Sx2190,
+            Self::Z10Heli,
+            Self::Z8Heli,
+            Self::Jh7Jet,
+            Self::J10cJet,
+            Self::Gql111Avlb,
+            Self::InfantryChn,
+            Self::Leclerc,
+            Self::Vbci,
+            Self::Amx10rc,
+            Self::Caesar,
+            Self::CrotaleNg,
+            Self::VabMephisto,
+            Self::Trm10000,
+            Self::TigerHadHeli,
+            Self::CaracalHeli,
+            Self::Mirage2000dJet,
+            Self::RafaleJet,
+            Self::SpratAvlb,
+            Self::InfantryFra,
+            Self::Challenger2,
+            Self::Warrior,
+            Self::Scimitar,
+            Self::As90,
+            Self::StormerHvm,
+            Self::Fv102Striker,
+            Self::ManSv,
+            Self::ApacheHeli,
+            Self::MerlinHeli,
+            Self::HarrierJet,
+            Self::TyphoonGbrJet,
+            Self::TitanAvlb,
+            Self::InfantryGbr,
         ]
     }
 
     pub fn is_infantry(self) -> bool {
-        matches!(self, Self::InfantryDeu | Self::InfantryRus)
+        matches!(
+            self,
+            Self::InfantryDeu
+                | Self::InfantryRus
+                | Self::InfantryChn
+                | Self::InfantryFra
+                | Self::InfantryGbr
+        )
     }
 
     pub fn is_helicopter(self) -> bool {
         matches!(
             self,
-            Self::TigerHeli | Self::Nh90Heli | Self::Ka52Heli | Self::Mi8Heli
+            Self::TigerHeli
+                | Self::Nh90Heli
+                | Self::Ka52Heli
+                | Self::Mi8Heli
+                | Self::Z10Heli
+                | Self::Z8Heli
+                | Self::TigerHadHeli
+                | Self::CaracalHeli
+                | Self::ApacheHeli
+                | Self::MerlinHeli
         )
     }
 
     pub fn is_aircraft(self) -> bool {
         matches!(
             self,
-            Self::TornadoJet | Self::EurofighterJet | Self::Su25Jet | Self::Su27Jet
+            Self::TornadoJet
+                | Self::EurofighterJet
+                | Self::Su25Jet
+                | Self::Su27Jet
+                | Self::Jh7Jet
+                | Self::J10cJet
+                | Self::Mirage2000dJet
+                | Self::RafaleJet
+                | Self::HarrierJet
+                | Self::TyphoonGbrJet
         )
     }
 }
@@ -215,6 +360,45 @@ pub fn build_unit_mesh(kind: UnitMeshKind) -> UnitMeshPair {
         UnitMeshKind::Su27Jet => build_su27_jet(),
         UnitMeshKind::Mtu72Avlb => build_mtu72_avlb(),
         UnitMeshKind::InfantryRus => build_infantry_rus(),
+        UnitMeshKind::Ztz99a => crate::unit_mesh_china::build_ztz99a(),
+        UnitMeshKind::Zbd04a => crate::unit_mesh_china::build_zbd04a(),
+        UnitMeshKind::Zbl08Rec => crate::unit_mesh_china::build_zbl08_rec(),
+        UnitMeshKind::Plz05 => crate::unit_mesh_china::build_plz05(),
+        UnitMeshKind::Pgz09 => crate::unit_mesh_china::build_pgz09(),
+        UnitMeshKind::Aft10 => crate::unit_mesh_china::build_aft10(),
+        UnitMeshKind::Sx2190 => crate::unit_mesh_china::build_sx2190(),
+        UnitMeshKind::Z10Heli => crate::unit_mesh_china::build_z10_heli(),
+        UnitMeshKind::Z8Heli => crate::unit_mesh_china::build_z8_heli(),
+        UnitMeshKind::Jh7Jet => crate::unit_mesh_china::build_jh7_jet(),
+        UnitMeshKind::J10cJet => crate::unit_mesh_china::build_j10c_jet(),
+        UnitMeshKind::Gql111Avlb => crate::unit_mesh_china::build_gql111_avlb(),
+        UnitMeshKind::InfantryChn => crate::unit_mesh_china::build_infantry_chn(),
+        UnitMeshKind::Leclerc => crate::unit_mesh_france::build_leclerc(),
+        UnitMeshKind::Vbci => crate::unit_mesh_france::build_vbci(),
+        UnitMeshKind::Amx10rc => crate::unit_mesh_france::build_amx10rc(),
+        UnitMeshKind::Caesar => crate::unit_mesh_france::build_caesar(),
+        UnitMeshKind::CrotaleNg => crate::unit_mesh_france::build_crotale_ng(),
+        UnitMeshKind::VabMephisto => crate::unit_mesh_france::build_vab_mephisto(),
+        UnitMeshKind::Trm10000 => crate::unit_mesh_france::build_trm10000(),
+        UnitMeshKind::TigerHadHeli => crate::unit_mesh_france::build_tiger_had_heli(),
+        UnitMeshKind::CaracalHeli => crate::unit_mesh_france::build_caracal_heli(),
+        UnitMeshKind::Mirage2000dJet => crate::unit_mesh_france::build_mirage2000d_jet(),
+        UnitMeshKind::RafaleJet => crate::unit_mesh_france::build_rafale_jet(),
+        UnitMeshKind::SpratAvlb => crate::unit_mesh_france::build_sprat_avlb(),
+        UnitMeshKind::InfantryFra => crate::unit_mesh_france::build_infantry_fra(),
+        UnitMeshKind::Challenger2 => crate::unit_mesh_britain::build_challenger2(),
+        UnitMeshKind::Warrior => crate::unit_mesh_britain::build_warrior(),
+        UnitMeshKind::Scimitar => crate::unit_mesh_britain::build_scimitar(),
+        UnitMeshKind::As90 => crate::unit_mesh_britain::build_as90(),
+        UnitMeshKind::StormerHvm => crate::unit_mesh_britain::build_stormer_hvm(),
+        UnitMeshKind::Fv102Striker => crate::unit_mesh_britain::build_fv102_striker(),
+        UnitMeshKind::ManSv => crate::unit_mesh_britain::build_man_sv(),
+        UnitMeshKind::ApacheHeli => crate::unit_mesh_britain::build_apache_heli(),
+        UnitMeshKind::MerlinHeli => crate::unit_mesh_britain::build_merlin_heli(),
+        UnitMeshKind::HarrierJet => crate::unit_mesh_britain::build_harrier_jet(),
+        UnitMeshKind::TyphoonGbrJet => crate::unit_mesh_britain::build_typhoon_gbr_jet(),
+        UnitMeshKind::TitanAvlb => crate::unit_mesh_britain::build_titan_avlb(),
+        UnitMeshKind::InfantryGbr => crate::unit_mesh_britain::build_infantry_gbr(),
     }
 }
 
@@ -363,7 +547,7 @@ pub fn build_ring_mesh(inner_r: f32, outer_r: f32, segs: u32) -> MeshData {
 // ============================================================================
 
 #[inline]
-fn make_vert(
+pub(crate) fn make_vert(
     pos: Vec3,
     normal: [f32; 3],
     color: [f32; 3],
@@ -382,7 +566,7 @@ fn make_vert(
 }
 
 #[inline]
-fn shade_color(color: [f32; 3], factor: f32) -> [f32; 3] {
+pub(crate) fn shade_color(color: [f32; 3], factor: f32) -> [f32; 3] {
     [
         (color[0] * factor).clamp(0.0, 1.0),
         (color[1] * factor).clamp(0.0, 1.0),
@@ -391,7 +575,7 @@ fn shade_color(color: [f32; 3], factor: f32) -> [f32; 3] {
 }
 
 #[inline]
-fn face_shade(color: [f32; 3], normal: Vec3, role: f32) -> [f32; 3] {
+pub(crate) fn face_shade(color: [f32; 3], normal: Vec3, role: f32) -> [f32; 3] {
     if role == ROLE_FIXED {
         let f = 0.88 + 0.14 * normal.y;
         shade_color(color, f.clamp(0.76, 1.04))
@@ -402,13 +586,13 @@ fn face_shade(color: [f32; 3], normal: Vec3, role: f32) -> [f32; 3] {
     }
 }
 
-fn push_tri_verts(m: &mut MeshData, verts: [InstVertex; 3]) {
+pub(crate) fn push_tri_verts(m: &mut MeshData, verts: [InstVertex; 3]) {
     let base = m.vertices.len() as u32;
     m.vertices.extend_from_slice(&verts);
     m.indices.extend_from_slice(&[base, base + 1, base + 2]);
 }
 
-fn push_box(m: &mut MeshData, center: Vec3, size: Vec3, color: [f32; 3], mat: f32, role: f32) {
+pub(crate) fn push_box(m: &mut MeshData, center: Vec3, size: Vec3, color: [f32; 3], mat: f32, role: f32) {
     let (top_ao, bot_ao) = if role == ROLE_FIXED {
         (1.0, 0.78)
     } else {
@@ -417,7 +601,7 @@ fn push_box(m: &mut MeshData, center: Vec3, size: Vec3, color: [f32; 3], mat: f3
     m.push_box(center, size, color, top_ao, bot_ao, mat, role);
 }
 
-fn push_rotated_box(
+pub(crate) fn push_rotated_box(
     m: &mut MeshData,
     center: Vec3,
     size: Vec3,
@@ -455,7 +639,7 @@ fn push_rotated_box(
 
 /// Tapered capped cylinder oriented between any two 3D points `start` and `end`.
 #[allow(clippy::too_many_arguments)]
-fn push_capped_cylinder(
+pub(crate) fn push_capped_cylinder(
     m: &mut MeshData,
     start: Vec3,
     end: Vec3,
@@ -555,7 +739,7 @@ fn push_capped_cylinder(
 }
 
 /// Extrudes a convex 2D `(z, y)` side profile from `x_min` to `x_max` with outward CCW winding.
-fn push_extruded_x_profile(
+pub(crate) fn push_extruded_x_profile(
     m: &mut MeshData,
     profile_zy: &[(f32, f32)],
     x_min: f32,
@@ -630,7 +814,7 @@ fn push_extruded_x_profile(
 
 /// Lofts a convex 2D `(x, z)` polygon from `bot_xz` at `y_min` to `top_xz` at `y_max`.
 #[allow(clippy::too_many_arguments)]
-fn push_frustum_y_polygon(
+pub(crate) fn push_frustum_y_polygon(
     m: &mut MeshData,
     bot_xz: &[(f32, f32)],
     top_xz: &[(f32, f32)],
@@ -707,7 +891,7 @@ fn push_frustum_y_polygon(
 }
 
 /// Extrudes a convex 2D `(x, y)` cross-section from `z_min` to `z_max` with outward CCW winding.
-fn push_extruded_z_profile(
+pub(crate) fn push_extruded_z_profile(
     m: &mut MeshData,
     profile_xy: &[(f32, f32)],
     z_min: f32,
@@ -782,7 +966,7 @@ fn push_extruded_z_profile(
 
 /// Builds a convex tapered wing/stabilizer/fin slab with automatic outward CCW winding.
 #[allow(clippy::too_many_arguments)]
-fn push_wing_panel(
+pub(crate) fn push_wing_panel(
     m: &mut MeshData,
     root_lead: Vec3,
     root_trail: Vec3,
@@ -837,7 +1021,7 @@ fn push_wing_panel(
 
 /// Builds a swept rotor blade radiating along `+X` in local space, rotated by `yaw` around `Y`.
 #[allow(clippy::too_many_arguments)]
-fn push_rotor_blade(
+pub(crate) fn push_rotor_blade(
     m: &mut MeshData,
     hub_center: Vec3,
     yaw: f32,
@@ -885,7 +1069,7 @@ fn push_rotor_blade(
 
 /// Builds a cylindrical dish with raised rim and central feed horn pointing along `forward`.
 #[allow(clippy::too_many_arguments)]
-fn push_radar_dish(
+pub(crate) fn push_radar_dish(
     m: &mut MeshData,
     center: Vec3,
     forward: Vec3,
@@ -958,7 +1142,7 @@ fn push_radar_dish(
 
 /// Adds a horizontal tire/roadwheel centered at `center`, axle along `X`.
 #[allow(clippy::too_many_arguments)]
-fn push_wheel(
+pub(crate) fn push_wheel(
     m: &mut MeshData,
     center: Vec3,
     radius: f32,
@@ -1045,7 +1229,7 @@ fn push_wheel(
 
 /// Builds one full tracked running-gear side strictly grounded at `y = 0.0`.
 #[allow(clippy::too_many_arguments)]
-fn push_track_assembly(
+pub(crate) fn push_track_assembly(
     m: &mut MeshData,
     x_center: f32,
     track_width: f32,
@@ -1202,7 +1386,7 @@ fn push_track_assembly(
 }
 
 /// Multi-tube angled smoke grenade launcher cluster mounted on turret cheek.
-fn push_smoke_pod(
+pub(crate) fn push_smoke_pod(
     m: &mut MeshData,
     base: Vec3,
     yaw: f32,
@@ -1228,7 +1412,7 @@ fn push_smoke_pod(
     }
 }
 
-fn push_hatch(m: &mut MeshData, center: Vec3, radius: f32, height: f32, role: f32) {
+pub(crate) fn push_hatch(m: &mut MeshData, center: Vec3, radius: f32, height: f32, role: f32) {
     push_capped_cylinder(
         m,
         center,
@@ -1253,7 +1437,7 @@ fn push_hatch(m: &mut MeshData, center: Vec3, radius: f32, height: f32, role: f3
     );
 }
 
-fn push_antenna(m: &mut MeshData, base: Vec3, height: f32, tilt_z: f32) {
+pub(crate) fn push_antenna(m: &mut MeshData, base: Vec3, height: f32, tilt_z: f32) {
     push_capped_cylinder(
         m,
         base,
@@ -1279,7 +1463,7 @@ fn push_antenna(m: &mut MeshData, base: Vec3, height: f32, tilt_z: f32) {
     );
 }
 
-fn push_commander_mg(m: &mut MeshData, base: Vec3, scale: f32) {
+pub(crate) fn push_commander_mg(m: &mut MeshData, base: Vec3, scale: f32) {
     push_capped_cylinder(
         m,
         base,
@@ -1332,7 +1516,7 @@ fn push_commander_mg(m: &mut MeshData, base: Vec3, scale: f32) {
     );
 }
 
-fn push_headlights_and_tails(m: &mut MeshData, front_x: f32, front_y: f32, front_z: f32, rear_x: f32, rear_y: f32, rear_z: f32) {
+pub(crate) fn push_headlights_and_tails(m: &mut MeshData, front_x: f32, front_y: f32, front_z: f32, rear_x: f32, rear_y: f32, rear_z: f32) {
     for sx in [-1.0_f32, 1.0_f32] {
         push_box(
             m,
@@ -1363,7 +1547,7 @@ fn push_headlights_and_tails(m: &mut MeshData, front_x: f32, front_y: f32, front
 
 /// Grid of angled Kontakt-5 ERA bricks placed along a surface basis.
 #[allow(clippy::too_many_arguments)]
-fn push_era_row(
+pub(crate) fn push_era_row(
     m: &mut MeshData,
     center: Vec3,
     rot: Quat,
@@ -7395,6 +7579,48 @@ mod tests {
             ("su27_jet", UnitMeshKind::Su27Jet),
             ("mtu72_avlb", UnitMeshKind::Mtu72Avlb),
             ("infantry_rus", UnitMeshKind::InfantryRus),
+            // China (PLA)
+            ("ztz99a", UnitMeshKind::Ztz99a),
+            ("zbd04a", UnitMeshKind::Zbd04a),
+            ("zbl08_rec", UnitMeshKind::Zbl08Rec),
+            ("plz05", UnitMeshKind::Plz05),
+            ("pgz09", UnitMeshKind::Pgz09),
+            ("aft10", UnitMeshKind::Aft10),
+            ("sx2190", UnitMeshKind::Sx2190),
+            ("z10_heli", UnitMeshKind::Z10Heli),
+            ("z8_heli", UnitMeshKind::Z8Heli),
+            ("jh7_jet", UnitMeshKind::Jh7Jet),
+            ("j10c_jet", UnitMeshKind::J10cJet),
+            ("gql111_avlb", UnitMeshKind::Gql111Avlb),
+            ("infantry_chn", UnitMeshKind::InfantryChn),
+            // France
+            ("leclerc", UnitMeshKind::Leclerc),
+            ("vbci", UnitMeshKind::Vbci),
+            ("amx10rc", UnitMeshKind::Amx10rc),
+            ("caesar", UnitMeshKind::Caesar),
+            ("crotale_ng", UnitMeshKind::CrotaleNg),
+            ("vab_mephisto", UnitMeshKind::VabMephisto),
+            ("trm10000", UnitMeshKind::Trm10000),
+            ("tiger_had_heli", UnitMeshKind::TigerHadHeli),
+            ("caracal_heli", UnitMeshKind::CaracalHeli),
+            ("mirage2000d_jet", UnitMeshKind::Mirage2000dJet),
+            ("rafale_jet", UnitMeshKind::RafaleJet),
+            ("sprat_avlb", UnitMeshKind::SpratAvlb),
+            ("infantry_fra", UnitMeshKind::InfantryFra),
+            // Great Britain
+            ("challenger2", UnitMeshKind::Challenger2),
+            ("warrior", UnitMeshKind::Warrior),
+            ("scimitar", UnitMeshKind::Scimitar),
+            ("as90", UnitMeshKind::As90),
+            ("stormer_hvm", UnitMeshKind::StormerHvm),
+            ("fv102_striker", UnitMeshKind::Fv102Striker),
+            ("man_sv", UnitMeshKind::ManSv),
+            ("apache_heli", UnitMeshKind::ApacheHeli),
+            ("merlin_heli", UnitMeshKind::MerlinHeli),
+            ("harrier_jet", UnitMeshKind::HarrierJet),
+            ("typhoon_gbr_jet", UnitMeshKind::TyphoonGbrJet),
+            ("titan_avlb", UnitMeshKind::TitanAvlb),
+            ("infantry_gbr", UnitMeshKind::InfantryGbr),
         ];
         assert_eq!(UnitMeshKind::all().len(), pairs.len());
         for (id, kind) in pairs {
@@ -7403,14 +7629,29 @@ mod tests {
         }
         assert!(UnitMeshKind::InfantryDeu.is_infantry());
         assert!(UnitMeshKind::InfantryRus.is_infantry());
+        assert!(UnitMeshKind::InfantryChn.is_infantry());
+        assert!(UnitMeshKind::InfantryFra.is_infantry());
+        assert!(UnitMeshKind::InfantryGbr.is_infantry());
         assert!(!UnitMeshKind::Leopard2.is_infantry());
         assert!(!UnitMeshKind::T90.is_infantry());
         assert!(UnitMeshKind::TigerHeli.is_helicopter());
         assert!(UnitMeshKind::Ka52Heli.is_helicopter());
+        assert!(UnitMeshKind::Z10Heli.is_helicopter());
+        assert!(UnitMeshKind::Z8Heli.is_helicopter());
+        assert!(UnitMeshKind::TigerHadHeli.is_helicopter());
+        assert!(UnitMeshKind::CaracalHeli.is_helicopter());
+        assert!(UnitMeshKind::ApacheHeli.is_helicopter());
+        assert!(UnitMeshKind::MerlinHeli.is_helicopter());
         assert!(!UnitMeshKind::TornadoJet.is_helicopter());
         assert!(!UnitMeshKind::Gepard.is_helicopter());
         assert!(UnitMeshKind::TornadoJet.is_aircraft());
         assert!(UnitMeshKind::Su25Jet.is_aircraft());
+        assert!(UnitMeshKind::Jh7Jet.is_aircraft());
+        assert!(UnitMeshKind::J10cJet.is_aircraft());
+        assert!(UnitMeshKind::Mirage2000dJet.is_aircraft());
+        assert!(UnitMeshKind::RafaleJet.is_aircraft());
+        assert!(UnitMeshKind::HarrierJet.is_aircraft());
+        assert!(UnitMeshKind::TyphoonGbrJet.is_aircraft());
         assert!(!UnitMeshKind::TigerHeli.is_aircraft());
         assert!(!UnitMeshKind::ManKat1.is_aircraft());
     }
@@ -7437,6 +7678,12 @@ mod tests {
                         | UnitMeshKind::Ural4320
                         | UnitMeshKind::BiberAvlb
                         | UnitMeshKind::Mtu72Avlb
+                        | UnitMeshKind::Sx2190
+                        | UnitMeshKind::Gql111Avlb
+                        | UnitMeshKind::Trm10000
+                        | UnitMeshKind::SpratAvlb
+                        | UnitMeshKind::ManSv
+                        | UnitMeshKind::TitanAvlb
                 );
 
             if no_turret {

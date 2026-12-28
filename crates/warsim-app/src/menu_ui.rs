@@ -5,10 +5,10 @@
 use glam::{Mat4, Vec4};
 use warsim_core::{
     AiDifficulty, BattleOutcome, BattleScale, Biome, CaptureZone, CaptureZoneId, CommanderStance,
-    CommanderTaskforce, Era, FireRule, FormationKind, JetMission, MapSizePreset, MapType,
-    MissionMode, MoraleState, NationConfig, NationId, PlayerId, SimHudView, SimUnit, TaskforceId,
-    TeamPreset, TeamRoster, TechUpgradeId, UnitArchetype, UnitId, UnitOrder, UnitRole,
-    WeatherKind, WeatherPreference,
+    CommanderTaskforce, CountryBadgeStyle, Era, FireRule, FlagPattern, FormationKind, JetMission,
+    MAX_PLAYERS, MapSizePreset, MapType, MissionMode, MoraleState, NationCatalog, NationConfig,
+    NationId, PlayerId, PlayerSlotConfig, SimHudView, SimUnit, TaskforceId, TeamPreset, TeamRoster,
+    TechUpgradeId, UnitArchetype, UnitId, UnitOrder, UnitRole, WeatherKind, WeatherPreference,
     budget_for_team, builtin_presets_for, max_count_for_role, player_color,
 };
 use warsim_render::{LightingPreset, ShadowQuality};
@@ -41,9 +41,64 @@ pub enum CommandMode {
     DeployBridge,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum QuickSpSetup {
+    Vs1v1,
+    Team2v1,
+    Team3v1,
+    Team1v3,
+    Team2v2,
+    Team3v3,
+    Ffa3,
+    Ffa4,
+    Team2v2v2,
+    Ffa6,
+}
+
+impl QuickSpSetup {
+    pub fn label_de(self) -> &'static str {
+        match self {
+            Self::Vs1v1 => "1v1",
+            Self::Team2v1 => "2v1",
+            Self::Team3v1 => "3v1",
+            Self::Team1v3 => "1v3",
+            Self::Team2v2 => "2v2",
+            Self::Team3v3 => "3v3",
+            Self::Ffa3 => "1v1v1",
+            Self::Ffa4 => "1v1v1v1",
+            Self::Team2v2v2 => "2v2v2",
+            Self::Ffa6 => "6er FFA",
+        }
+    }
+
+    pub fn all() -> &'static [Self] {
+        &[
+            Self::Vs1v1,
+            Self::Team2v1,
+            Self::Team3v1,
+            Self::Team1v3,
+            Self::Team2v2,
+            Self::Team3v3,
+            Self::Ffa3,
+            Self::Ffa4,
+            Self::Team2v2v2,
+            Self::Ffa6,
+        ]
+    }
+}
+
+pub const AI_TACTIC_OPTIONS: &[&str] = &[
+    "Zufällig",
+    "Ausgewogen",
+    "Panzerkeil",
+    "Aufklärung & Luft",
+    "Artillerie & Verteidigung",
+];
+
 #[derive(Clone, Debug)]
 pub struct SkirmishSetup {
     pub player_nation: NationId,
+    pub enemy_nation: NationId,
     pub era: Era,
     pub scale: BattleScale,
     pub seed: u64,
@@ -57,6 +112,166 @@ pub struct SkirmishSetup {
     pub roster: TeamRoster,
     pub roster_name: String,
     pub roster_customized: bool,
+    pub sp_slots: Vec<PlayerSlotConfig>,
+    pub sp_rules_customized: bool,
+    pub enable_bp_economy: bool,
+    pub starting_cp: f32,
+    pub cp_income_mult: f32,
+    pub fog_of_war: bool,
+    pub vp_limit: f32,
+    pub match_duration_min: u16,
+    pub tech_unlocked_start: u8,
+}
+
+impl SkirmishSetup {
+    pub fn default_sp_slots(
+        player_nation: NationId,
+        enemy_nation: NationId,
+        ai_difficulty: AiDifficulty,
+    ) -> Vec<PlayerSlotConfig> {
+        let all_n = NationId::all();
+        let mut slots = Vec::with_capacity(MAX_PLAYERS);
+        for i in 0..MAX_PLAYERS {
+            let nat = match i {
+                0 => player_nation,
+                1 => enemy_nation,
+                _ => all_n[i % NationId::COUNT],
+            };
+            let team = if i == 0 { 0 } else { 1 };
+            let mut s = PlayerSlotConfig::empty(PlayerId(i as u8), nat, team);
+            s.color = player_color(PlayerId(i as u8));
+            if i == 0 {
+                s.active = true;
+                s.is_ai = false;
+                s.name = "Spieler".to_string();
+                s.ready = true;
+                s.roster_name = "Ausgewogen".to_string();
+            } else {
+                s.active = i == 1;
+                s.is_ai = true;
+                s.ai_difficulty = ai_difficulty;
+                s.name = format!("KI {}", i + 1);
+                s.ready = true;
+                s.roster_name = "Zufällig".to_string();
+            }
+            slots.push(s);
+        }
+        slots
+    }
+
+    pub fn ensure_sp_slots(&mut self) {
+        if self.sp_slots.len() != MAX_PLAYERS {
+            self.sp_slots =
+                Self::default_sp_slots(self.player_nation, self.enemy_nation, self.ai_difficulty);
+        }
+    }
+
+    pub fn apply_quick_sp_setup(&mut self, kind: QuickSpSetup) {
+        self.ensure_sp_slots();
+        let (active_n, teams): (usize, [u8; MAX_PLAYERS]) = match kind {
+            QuickSpSetup::Vs1v1 => (2, [0, 1, 1, 1, 1, 1]),
+            QuickSpSetup::Team2v1 => (3, [0, 0, 1, 1, 1, 1]),
+            QuickSpSetup::Team3v1 => (4, [0, 0, 0, 1, 1, 1]),
+            QuickSpSetup::Team1v3 => (4, [0, 1, 1, 1, 1, 1]),
+            QuickSpSetup::Team2v2 => (4, [0, 0, 1, 1, 1, 1]),
+            QuickSpSetup::Team3v3 => (6, [0, 0, 0, 1, 1, 1]),
+            QuickSpSetup::Ffa3 => (3, [0, 1, 2, 3, 4, 5]),
+            QuickSpSetup::Ffa4 => (4, [0, 1, 2, 3, 4, 5]),
+            QuickSpSetup::Team2v2v2 => (6, [0, 0, 1, 1, 2, 2]),
+            QuickSpSetup::Ffa6 => (6, [0, 1, 2, 3, 4, 5]),
+        };
+        let rivals: Vec<NationId> = NationId::all()
+            .iter()
+            .copied()
+            .filter(|&n| n != self.player_nation)
+            .collect();
+        let mut ally_i = 0usize;
+        let mut foe_i = 0usize;
+        for i in 0..MAX_PLAYERS {
+            let slot = &mut self.sp_slots[i];
+            slot.active = i < active_n;
+            slot.team = teams[i];
+            slot.is_ai = i > 0;
+            slot.ready = true;
+            if i == 0 {
+                slot.nation = self.player_nation;
+                slot.name = "Spieler".to_string();
+            } else {
+                slot.name = format!("KI {}", i + 1);
+                slot.ai_difficulty = self.ai_difficulty;
+                slot.roster_name = "Zufällig".to_string();
+                if matches!(kind, QuickSpSetup::Vs1v1) && i == 1 {
+                    slot.nation = self.enemy_nation;
+                } else if slot.team == teams[0] {
+                    slot.nation = rivals[ally_i % rivals.len()];
+                    ally_i += 1;
+                } else {
+                    slot.nation = rivals[foe_i % rivals.len()];
+                    foe_i += 1;
+                }
+            }
+        }
+        if matches!(kind, QuickSpSetup::Vs1v1) {
+            self.enemy_nation = self.sp_slots[1].nation;
+        }
+    }
+
+    pub fn active_slot_count(&self) -> usize {
+        self.sp_slots.iter().filter(|s| s.active).count()
+    }
+
+    pub fn distinct_team_count(&self) -> usize {
+        let mut teams: Vec<u8> = self
+            .sp_slots
+            .iter()
+            .filter(|s| s.active)
+            .map(|s| s.team)
+            .collect();
+        teams.sort_unstable();
+        teams.dedup();
+        teams.len()
+    }
+
+    pub fn format_summary_de(&self) -> String {
+        let mut counts: std::collections::BTreeMap<u8, usize> = std::collections::BTreeMap::new();
+        for s in self.sp_slots.iter().filter(|s| s.active) {
+            *counts.entry(s.team).or_insert(0) += 1;
+        }
+        if counts.is_empty() {
+            return "0 Spieler".to_string();
+        }
+        let parts: Vec<String> = counts.values().map(|c| c.to_string()).collect();
+        let ffa = counts.len() >= 3 && counts.values().all(|&c| c == 1);
+        if ffa {
+            format!("{} FFA", parts.join("v"))
+        } else {
+            parts.join("v")
+        }
+    }
+
+    pub fn team_composition_de(&self) -> String {
+        let mut by_team: std::collections::BTreeMap<u8, Vec<&'static str>> =
+            std::collections::BTreeMap::new();
+        for s in self.sp_slots.iter().filter(|s| s.active) {
+            by_team.entry(s.team).or_default().push(s.nation.short_code());
+        }
+        by_team
+            .values()
+            .map(|nats| nats.join("+"))
+            .collect::<Vec<_>>()
+            .join("  vs  ")
+    }
+
+    pub fn uses_multi_slot_engine(&self) -> bool {
+        self.active_slot_count() > 2
+            || self.sp_rules_customized
+            || self.sp_slots.first().is_some_and(|s| s.team != 0)
+            || self
+                .sp_slots
+                .iter()
+                .skip(1)
+                .any(|s| s.active && (s.team != 1 || s.roster_name != "Zufällig"))
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -75,6 +290,8 @@ pub enum UiAction {
     OpenSandbox,
     OpenTeamBuilder,
     CloseTeamBuilder,
+    OpenSpBattleConfig,
+    CloseSpBattleConfig,
     SaveTeamPreset(String),
     DeleteTeamPreset(String),
     ReturnToMainMenu,
@@ -187,6 +404,101 @@ pub fn draw_country_flag(painter: &egui::Painter, rect: egui::Rect, colors: [[f3
     );
 }
 
+/// Draws an authentic national vector flag supporting horizontal/vertical tricolors,
+/// the Chinese five-star banner, and the Union Jack. Strictly no NATO APP-6 symbols.
+pub fn draw_country_flag_styled(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    badge: &CountryBadgeStyle,
+) {
+    match badge.flag_pattern {
+        FlagPattern::HorizontalTricolor => {
+            draw_country_flag(painter, rect, badge.flag_colors);
+            return;
+        }
+        FlagPattern::VerticalTricolor => {
+            let sw = rect.width() / 3.0;
+            for (i, fc) in badge.flag_colors.iter().enumerate() {
+                let left = rect.left() + i as f32 * sw;
+                let right = if i == 2 {
+                    rect.right()
+                } else {
+                    rect.left() + (i + 1) as f32 * sw
+                };
+                let stripe =
+                    Rect::from_min_max(Pos2::new(left, rect.top()), Pos2::new(right, rect.bottom()));
+                painter.rect_filled(stripe, CornerRadius::ZERO, color_from_rgb01(*fc));
+            }
+        }
+        FlagPattern::ChinaFiveStars => {
+            let red = color_from_rgb01(badge.flag_colors[0]);
+            let gold = color_from_rgb01(badge.flag_colors[1]);
+            painter.rect_filled(rect, CornerRadius::ZERO, red);
+            let w = rect.width();
+            let h = rect.height();
+            let cx = rect.left() + w * 0.22;
+            let cy = rect.top() + h * 0.34;
+            painter.circle_filled(Pos2::new(cx, cy), (h * 0.16).max(1.4), gold);
+            for (ox, oy) in [(0.36, 0.18), (0.41, 0.29), (0.41, 0.43), (0.36, 0.54)] {
+                painter.circle_filled(
+                    Pos2::new(rect.left() + w * ox, rect.top() + h * oy),
+                    (h * 0.065).max(0.8),
+                    gold,
+                );
+            }
+        }
+        FlagPattern::UnionJack => {
+            let navy = color_from_rgb01(badge.flag_colors[0]);
+            let white = color_from_rgb01(badge.flag_colors[1]);
+            let red = color_from_rgb01(badge.flag_colors[2]);
+            painter.rect_filled(rect, CornerRadius::ZERO, navy);
+            let cp = painter.with_clip_rect(rect);
+            let tl = rect.left_top();
+            let tr = rect.right_top();
+            let bl = rect.left_bottom();
+            let br = rect.right_bottom();
+            let h = rect.height();
+            let w = rect.width();
+            cp.line_segment([tl, br], Stroke::new((h * 0.24).max(1.8), white));
+            cp.line_segment([tr, bl], Stroke::new((h * 0.24).max(1.8), white));
+            cp.line_segment([tl, br], Stroke::new((h * 0.11).max(0.9), red));
+            cp.line_segment([tr, bl], Stroke::new((h * 0.11).max(0.9), red));
+            let mid_x = rect.center().x;
+            let mid_y = rect.center().y;
+            let wh_v = (w * 0.24).max(2.6);
+            let wh_h = (h * 0.30).max(2.6);
+            cp.rect_filled(
+                Rect::from_center_size(Pos2::new(mid_x, mid_y), vec2(wh_v, h)),
+                CornerRadius::ZERO,
+                white,
+            );
+            cp.rect_filled(
+                Rect::from_center_size(Pos2::new(mid_x, mid_y), vec2(w, wh_h)),
+                CornerRadius::ZERO,
+                white,
+            );
+            let rd_v = (w * 0.13).max(1.4);
+            let rd_h = (h * 0.17).max(1.4);
+            cp.rect_filled(
+                Rect::from_center_size(Pos2::new(mid_x, mid_y), vec2(rd_v, h)),
+                CornerRadius::ZERO,
+                red,
+            );
+            cp.rect_filled(
+                Rect::from_center_size(Pos2::new(mid_x, mid_y), vec2(w, rd_h)),
+                CornerRadius::ZERO,
+                red,
+            );
+        }
+    }
+    painter.rect_stroke(
+        rect,
+        CornerRadius::ZERO,
+        Stroke::new(0.8, Color32::from_rgba_unmultiplied(255, 255, 255, 68)),
+        StrokeKind::Inside,
+    );
+}
+
 /// Applies the cohesive dark gunmetal-slate military-glass theme across egui.
 pub fn apply_tactical_theme(ctx: &Context) {
     ctx.global_style_mut(|style| {
@@ -277,15 +589,13 @@ fn with_alpha(c: Color32, a: u8) -> Color32 {
 }
 
 #[inline]
-fn get_nation_cfg<'a>(
-    nation: NationId,
-    deu: &'a NationConfig,
-    rus: &'a NationConfig,
-) -> &'a NationConfig {
-    match nation {
-        NationId::Germany => deu,
-        NationId::Russia => rus,
-    }
+fn get_nation_cfg<'a>(nation: NationId, nations: &'a NationCatalog) -> &'a NationConfig {
+    nations.get(nation)
+}
+
+#[inline]
+fn side_nation_pair(sim: &SimHudView<'_>) -> (NationId, NationId) {
+    (sim.side_nations[0], sim.side_nations[1])
 }
 
 fn glass_frame(fill: Color32, stroke: Stroke, radius: u8, margin: Margin) -> Frame {
@@ -709,10 +1019,10 @@ fn find_unit(units: &[SimUnit], id: UnitId) -> Option<&SimUnit> {
 pub fn build_main_menu(
     ctx: &Context,
     setup: &mut SkirmishSetup,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     custom_presets: &[TeamPreset],
     team_builder_open: bool,
+    sp_config_open: bool,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     let screen = ctx.content_rect();
@@ -779,12 +1089,14 @@ pub fn build_main_menu(
                         let col_w = (panel_w - col_gap - 6.0) * 0.5;
                         let inner_w = col_w;
 
-                        let cur_cfg = get_nation_cfg(setup.player_nation, deu_cfg, rus_cfg);
+                        let cur_cfg = get_nation_cfg(setup.player_nation, nations);
                         let budget = budget_for_team(setup.scale, setup.mission_mode);
                         let cost = setup.roster.total_cost(cur_cfg);
                         let combat_n = setup.roster.combat_unit_count(cur_cfg);
                         let over_budget = cost > budget;
-                        let team_valid = !over_budget && combat_n > 0;
+                        let slots_valid =
+                            setup.active_slot_count() >= 2 && setup.distinct_team_count() >= 2;
+                        let team_valid = !over_budget && combat_n > 0 && slots_valid;
 
                         // Balanced 2-column configuration layout.
                         ui.horizontal_top(|ui| {
@@ -795,20 +1107,144 @@ pub fn build_main_menu(
                                 ui.set_width(col_w);
 
                                 ui.label(
-                                    RichText::new("STREITKRÄFTE")
+                                    RichText::new("EIGENE NATION")
                                         .font(FontId::proportional(10.0))
                                         .strong()
                                         .color(TEXT_SECONDARY),
                                 );
                                 ui.add_space(3.0);
-                                let card_gap = 8.0;
-                                let card_w = (col_w - card_gap) * 0.5;
+                                let tile_gap = 4.0;
+                                let all_nats = NationId::all();
+                                let tile_w = (col_w - tile_gap * (all_nats.len() as f32 - 1.0))
+                                    / all_nats.len() as f32;
                                 ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = card_gap;
-                                    for cfg in [deu_cfg, rus_cfg] {
-                                        let is_selected = setup.player_nation == cfg.id;
-                                        if draw_nation_card(ui, cfg, card_w, is_selected) {
-                                            setup.player_nation = cfg.id;
+                                    ui.spacing_mut().item_spacing.x = tile_gap;
+                                    for &nat in all_nats {
+                                        let cfg = nations.get(nat);
+                                        let is_selected = setup.player_nation == nat;
+                                        let accent = color_from_rgb01(cfg.badge.accent_color);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(tile_w, 42.0),
+                                            Sense::click(),
+                                        );
+                                        let p = ui.painter();
+                                        p.rect(
+                                            rect,
+                                            CornerRadius::same(5),
+                                            if is_selected {
+                                                Color32::from_rgba_unmultiplied(30, 39, 50, 246)
+                                            } else if resp.hovered() {
+                                                CARD_BG_ACTIVE
+                                            } else {
+                                                CARD_BG
+                                            },
+                                            Stroke::new(
+                                                if is_selected { 1.5 } else { 0.9 },
+                                                if is_selected {
+                                                    accent
+                                                } else if resp.hovered() {
+                                                    BORDER_STRONG
+                                                } else {
+                                                    BORDER_SUBTLE
+                                                },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                        let fr = Rect::from_center_size(
+                                            Pos2::new(rect.center().x, rect.top() + 14.0),
+                                            vec2(26.0, 16.0),
+                                        );
+                                        draw_country_flag_styled(p, fr, &cfg.badge);
+                                        p.text(
+                                            Pos2::new(rect.center().x, rect.bottom() - 9.0),
+                                            Align2::CENTER_CENTER,
+                                            nat.short_code(),
+                                            FontId::monospace(10.0),
+                                            if is_selected { accent } else { TEXT_PRIMARY },
+                                        );
+                                        if resp
+                                            .on_hover_text(&cfg.display_name)
+                                            .clicked()
+                                        {
+                                            setup.player_nation = nat;
+                                            if let Some(s0) = setup.sp_slots.first_mut() {
+                                                s0.nation = nat;
+                                            }
+                                            if setup.enemy_nation == nat {
+                                                let rival = nat.default_rival();
+                                                setup.enemy_nation = rival;
+                                                if setup.active_slot_count() == 2
+                                                    && let Some(s1) = setup.sp_slots.get_mut(1)
+                                                {
+                                                    s1.nation = rival;
+                                                }
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                let _ = draw_nation_card(ui, cur_cfg, col_w, true);
+
+                                ui.add_space(5.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    ui.label(
+                                        RichText::new("GEGNER:")
+                                            .font(FontId::proportional(9.8))
+                                            .strong()
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    let rem_w = (col_w - 58.0).max(160.0);
+                                    let ew = (rem_w - 4.0 * 4.0) / 5.0;
+                                    for &nat in NationId::all() {
+                                        let cfg = nations.get(nat);
+                                        let is_enemy = setup.enemy_nation == nat;
+                                        let is_same_as_player = setup.player_nation == nat;
+                                        let accent = color_from_rgb01(cfg.badge.accent_color);
+                                        let (rect, resp) = ui.allocate_exact_size(
+                                            vec2(ew, 22.0),
+                                            Sense::click(),
+                                        );
+                                        let p = ui.painter();
+                                        p.rect(
+                                            rect,
+                                            CornerRadius::same(4),
+                                            if is_enemy {
+                                                with_alpha(accent, 52)
+                                            } else if is_same_as_player {
+                                                CARD_BG_MUTED
+                                            } else {
+                                                CARD_BG
+                                            },
+                                            Stroke::new(
+                                                if is_enemy { 1.3 } else { 0.8 },
+                                                if is_enemy { accent } else { BORDER_SUBTLE },
+                                            ),
+                                            StrokeKind::Inside,
+                                        );
+                                        let fr = Rect::from_min_size(
+                                            Pos2::new(rect.left() + 5.0, rect.center().y - 5.0),
+                                            vec2(15.0, 10.0),
+                                        );
+                                        draw_country_flag_styled(p, fr, &cfg.badge);
+                                        p.text(
+                                            Pos2::new(fr.right() + 4.0, rect.center().y),
+                                            Align2::LEFT_CENTER,
+                                            nat.short_code(),
+                                            FontId::monospace(9.4),
+                                            if is_enemy {
+                                                accent
+                                            } else if is_same_as_player {
+                                                TEXT_MUTED
+                                            } else {
+                                                TEXT_PRIMARY
+                                            },
+                                        );
+                                        if !is_same_as_player && resp.clicked() {
+                                            setup.enemy_nation = nat;
+                                            if let Some(s1) = setup.sp_slots.get_mut(1) {
+                                                s1.nation = nat;
+                                            }
                                         }
                                     }
                                 });
@@ -842,6 +1278,9 @@ pub fn build_main_menu(
                                         ));
                                         if ui.add(btn).clicked() {
                                             setup.mission_mode = mode;
+                                            if !setup.sp_rules_customized {
+                                                setup.enable_bp_economy = mode.uses_live_economy();
+                                            }
                                         }
                                     }
                                 });
@@ -1288,7 +1727,94 @@ pub fn build_main_menu(
                             });
                         });
 
-                        ui.add_space(12.0);
+                        ui.add_space(10.0);
+
+                        // Full-width Singleplayer Battle Format & AI Teams bar (1v1 .. 3v3 .. 6er FFA).
+                        Frame::new()
+                            .fill(CARD_BG)
+                            .stroke(Stroke::new(
+                                1.0,
+                                if !slots_valid { BADGE_BAD } else { BORDER_SUBTLE },
+                            ))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(12, 7))
+                            .show(ui, |ui| {
+                                let box_w = (panel_w - 30.0).max(300.0);
+                                ui.set_width(box_w);
+                                ui.horizontal(|ui| {
+                                    ui.allocate_ui_with_layout(
+                                        vec2((box_w - 156.0).max(160.0), 30.0),
+                                        Layout::top_down(Align::LEFT),
+                                        |ui| {
+                                            ui.spacing_mut().item_spacing.y = 1.0;
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 6.0;
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "GEFECHTSFORMAT · {}",
+                                                        setup.format_summary_de()
+                                                    ))
+                                                    .font(FontId::proportional(10.4))
+                                                    .strong()
+                                                    .color(BRASS_BRIGHT),
+                                                );
+                                                ui.label(
+                                                    RichText::new(setup.team_composition_de())
+                                                        .font(FontId::monospace(9.0))
+                                                        .color(TEXT_SECONDARY),
+                                                );
+                                            });
+                                            ui.horizontal(|ui| {
+                                                ui.spacing_mut().item_spacing.x = 3.0;
+                                                let cur_sum = setup.format_summary_de();
+                                                for q in [
+                                                    QuickSpSetup::Vs1v1,
+                                                    QuickSpSetup::Team2v2,
+                                                    QuickSpSetup::Team3v3,
+                                                    QuickSpSetup::Team3v1,
+                                                    QuickSpSetup::Team1v3,
+                                                    QuickSpSetup::Ffa3,
+                                                    QuickSpSetup::Ffa4,
+                                                ] {
+                                                    let active = cur_sum == q.label_de()
+                                                        || (matches!(q, QuickSpSetup::Ffa3) && cur_sum == "1v1v1 FFA")
+                                                        || (matches!(q, QuickSpSetup::Ffa4) && cur_sum == "1v1v1v1 FFA");
+                                                    let qb = egui::Button::new(
+                                                        RichText::new(q.label_de())
+                                                            .font(FontId::monospace(8.6))
+                                                            .color(if active { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                                    )
+                                                    .min_size(vec2(38.0, 17.0))
+                                                    .fill(if active { BRASS_FILL } else { GLASS_BG })
+                                                    .stroke(Stroke::new(
+                                                        0.8,
+                                                        if active { BRASS } else { BORDER_SUBTLE },
+                                                    ));
+                                                    if ui.add(qb).clicked() {
+                                                        setup.apply_quick_sp_setup(q);
+                                                    }
+                                                }
+                                            });
+                                        },
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        let cfg_btn = egui::Button::new(
+                                            RichText::new("Slots & Regeln…")
+                                                .font(FontId::proportional(10.6))
+                                                .strong()
+                                                .color(BRASS_BRIGHT),
+                                        )
+                                        .min_size(vec2(138.0, 26.0))
+                                        .fill(BRASS_FILL)
+                                        .stroke(Stroke::new(1.0, BRASS));
+                                        if ui.add(cfg_btn).clicked() {
+                                            actions.push(UiAction::OpenSpBattleConfig);
+                                        }
+                                    });
+                                });
+                            });
+
+                        ui.add_space(6.0);
 
                         // Full-width Gefechtsverband summary bar.
                         let mode_tag = if setup.mission_mode.uses_live_economy() {
@@ -1353,7 +1879,9 @@ pub fn build_main_menu(
                                     });
                                 });
                                 if !team_valid {
-                                    let warn = if combat_n == 0 {
+                                    let warn = if !slots_valid {
+                                        "Mindestens 2 aktive Spieler in 2 verschiedenen Teams erforderlich!"
+                                    } else if combat_n == 0 {
                                         "Mindestens 1 Kampfeinheit im Team erforderlich!"
                                     } else {
                                         "Budget überschritten — bitte Team anpassen!"
@@ -1470,22 +1998,471 @@ pub fn build_main_menu(
         });
 
     if team_builder_open {
-        draw_team_builder_modal(ctx, setup, deu_cfg, rus_cfg, custom_presets, &mut actions);
+        draw_team_builder_modal(ctx, setup, nations, custom_presets, &mut actions);
+    } else if sp_config_open {
+        draw_sp_battle_config_modal(ctx, setup, nations, &mut actions);
     }
 
     actions
 }
 
+fn draw_sp_battle_config_modal(
+    ctx: &Context,
+    setup: &mut SkirmishSetup,
+    nations: &NationCatalog,
+    actions: &mut Vec<UiAction>,
+) {
+    setup.ensure_sp_slots();
+    draw_scrim(ctx, "warsim_sp_cfg_scrim");
+    let screen = ctx.content_rect();
+    let modal_w = 960.0_f32.min((screen.width() - 32.0).max(640.0));
+    let body_h = (screen.height() - 180.0).clamp(240.0, 500.0);
+    let left_w = ((modal_w - 22.0) * 0.62).max(400.0);
+    let right_w = (modal_w - left_w - 22.0).max(220.0);
+    let slots_valid = setup.active_slot_count() >= 2 && setup.distinct_team_count() >= 2;
+
+    egui::Area::new(Id::unique("warsim_sp_battle_cfg_modal"))
+        .order(Order::Foreground)
+        .anchor(Align2::CENTER_CENTER, [0.0, 0.0])
+        .constrain(true)
+        .show(ctx, |ui| {
+            glass_frame(
+                GLASS_BG_DEEP,
+                Stroke::new(1.4, with_alpha(BRASS, 195)),
+                8,
+                Margin::symmetric(16, 12),
+            )
+            .show(ui, |ui| {
+                ui.set_width(modal_w);
+
+                // Header.
+                ui.horizontal(|ui| {
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 0.0;
+                        ui.label(
+                            RichText::new("EINZELSPIELER — KI-GEFECHT KONFIGURIEREN")
+                                .font(FontId::proportional(15.5))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new(format!(
+                                "{}  ·  {}  ·  bis zu {} Fraktionen",
+                                setup.format_summary_de(),
+                                setup.team_composition_de(),
+                                MAX_PLAYERS
+                            ))
+                            .font(FontId::monospace(9.8))
+                            .color(if slots_valid { BRASS_BRIGHT } else { BADGE_BAD }),
+                        );
+                    });
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let close_b = egui::Button::new(
+                            RichText::new("Übernehmen")
+                                .size(11.0)
+                                .strong()
+                                .color(Color32::from_rgb(16, 18, 22)),
+                        )
+                        .min_size(vec2(104.0, 26.0))
+                        .fill(Color32::from_rgb(206, 162, 54))
+                        .stroke(Stroke::new(1.0, BRASS_BRIGHT));
+                        if ui.add(close_b).clicked() {
+                            actions.push(UiAction::CloseSpBattleConfig);
+                        }
+                        let reset_b = egui::Button::new(
+                            RichText::new("Standard (1v1)").size(10.2).color(TEXT_SECONDARY),
+                        )
+                        .min_size(vec2(100.0, 26.0))
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(0.9, BORDER_SUBTLE));
+                        if ui.add(reset_b).clicked() {
+                            setup.sp_rules_customized = false;
+                            setup.enable_bp_economy = setup.mission_mode.uses_live_economy();
+                            setup.starting_cp = 250.0;
+                            setup.cp_income_mult = 1.0;
+                            setup.fog_of_war = true;
+                            setup.vp_limit = 1000.0;
+                            setup.match_duration_min = 20;
+                            setup.tech_unlocked_start = 0;
+                            setup.apply_quick_sp_setup(QuickSpSetup::Vs1v1);
+                        }
+                    });
+                });
+
+                ui.add_space(6.0);
+
+                // Quick setup preset pills.
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    ui.label(
+                        RichText::new("SCHNELLWAHL:")
+                            .font(FontId::proportional(9.4))
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    for &q in QuickSpSetup::all() {
+                        let qb = egui::Button::new(
+                            RichText::new(q.label_de())
+                                .font(FontId::monospace(9.4))
+                                .color(TEXT_PRIMARY),
+                        )
+                        .min_size(vec2(52.0, 21.0))
+                        .fill(CARD_BG)
+                        .stroke(Stroke::new(0.9, BORDER_SUBTLE));
+                        if ui.add(qb).clicked() {
+                            setup.apply_quick_sp_setup(q);
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(6.0);
+
+                ui.horizontal_top(|ui| {
+                    ui.spacing_mut().item_spacing.x = 16.0;
+
+                    // LEFT: 6 configurable slots inside ScrollArea.
+                    ui.vertical(|ui| {
+                        ui.set_width(left_w);
+                        ui.label(
+                            RichText::new("SLOTS (P1–P6 · DU + BIS ZU 5 KIs)")
+                                .font(FontId::proportional(10.0))
+                                .strong()
+                                .color(BRASS_BRIGHT),
+                        );
+                        ui.add_space(3.0);
+                        ScrollArea::vertical()
+                            .id_salt("sp_cfg_slots_scroll")
+                            .max_height(body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| {
+                                let mut new_player_nat = None;
+                                for i in 0..MAX_PLAYERS {
+                                    let is_player = i == 0;
+                                    let slot = &mut setup.sp_slots[i];
+                                    let pcol = color_from_rgb01(player_color(slot.id));
+                                    Frame::new()
+                                        .fill(if slot.active { CARD_BG } else { CARD_BG_MUTED })
+                                        .stroke(Stroke::new(
+                                            if is_player { 1.3 } else { 0.9 },
+                                            if is_player {
+                                                pcol
+                                            } else if slot.active {
+                                                with_alpha(pcol, 150)
+                                            } else {
+                                                BORDER_SUBTLE
+                                            },
+                                        ))
+                                        .corner_radius(CornerRadius::same(5))
+                                        .inner_margin(Margin::symmetric(8, 6))
+                                        .show(ui, |ui| {
+                                            ui.set_width(left_w - 18.0);
+                                            // Row 1: swatch + label + flag + active toggle
+                                            ui.horizontal(|ui| {
+                                                let (sw, _) =
+                                                    ui.allocate_exact_size(vec2(4.5, 16.0), Sense::hover());
+                                                ui.painter().rect_filled(sw, CornerRadius::same(1), pcol);
+                                                ui.label(
+                                                    RichText::new(format!("P{}", i + 1))
+                                                        .font(FontId::monospace(10.2))
+                                                        .strong()
+                                                        .color(pcol),
+                                                );
+                                                let cfg = nations.get(slot.nation);
+                                                let (fr, _) =
+                                                    ui.allocate_exact_size(vec2(18.0, 11.0), Sense::hover());
+                                                draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
+                                                ui.label(
+                                                    RichText::new(if is_player {
+                                                        "DU (Spieler)"
+                                                    } else {
+                                                        &slot.name
+                                                    })
+                                                    .font(FontId::proportional(11.0))
+                                                    .strong()
+                                                    .color(if slot.active { TEXT_PRIMARY } else { TEXT_MUTED }),
+                                                );
+                                                ui.with_layout(
+                                                    Layout::right_to_left(Align::Center),
+                                                    |ui| {
+                                                        if is_player {
+                                                            ui.label(
+                                                                RichText::new(format!(
+                                                                    "Deck: {}",
+                                                                    setup.roster_name
+                                                                ))
+                                                                .font(FontId::monospace(9.0))
+                                                                .color(BRASS_BRIGHT),
+                                                            );
+                                                        } else {
+                                                            let t_lbl = if slot.active { "Aktiv" } else { "Aus" };
+                                                            let tb = egui::Button::new(
+                                                                RichText::new(t_lbl)
+                                                                    .size(9.6)
+                                                                    .strong()
+                                                                    .color(if slot.active {
+                                                                        BADGE_GOOD
+                                                                    } else {
+                                                                        TEXT_MUTED
+                                                                    }),
+                                                            )
+                                                            .min_size(vec2(48.0, 19.0))
+                                                            .fill(if slot.active {
+                                                                Color32::from_rgba_unmultiplied(24, 52, 34, 225)
+                                                            } else {
+                                                                GLASS_BG
+                                                            })
+                                                            .stroke(Stroke::new(
+                                                                0.8,
+                                                                if slot.active {
+                                                                    BADGE_GOOD
+                                                                } else {
+                                                                    BORDER_SUBTLE
+                                                                },
+                                                            ));
+                                                            if ui.add(tb).clicked() {
+                                                                slot.active = !slot.active;
+                                                            }
+                                                        }
+                                                    },
+                                                );
+                                            });
+                                            if slot.active {
+                                                // Row 2: Nation & Team selectors
+                                                ui.horizontal_wrapped(|ui| {
+                                                    ui.spacing_mut().item_spacing.x = 3.0;
+                                                    for &nat in NationId::all() {
+                                                        let act = slot.nation == nat;
+                                                        let nb = egui::Button::new(
+                                                            RichText::new(nat.short_code())
+                                                                .font(FontId::monospace(9.0))
+                                                                .color(if act {
+                                                                    BRASS_BRIGHT
+                                                                } else {
+                                                                    TEXT_SECONDARY
+                                                                }),
+                                                        )
+                                                        .min_size(vec2(34.0, 19.0))
+                                                        .fill(if act { BRASS_FILL } else { GLASS_BG })
+                                                        .stroke(Stroke::new(
+                                                            if act { 1.1 } else { 0.7 },
+                                                            if act { BRASS } else { BORDER_SUBTLE },
+                                                        ));
+                                                        if ui.add(nb).clicked() {
+                                                            slot.nation = nat;
+                                                            if is_player {
+                                                                new_player_nat = Some(nat);
+                                                            }
+                                                        }
+                                                    }
+                                                    ui.separator();
+                                                    for t in 0u8..(MAX_PLAYERS as u8) {
+                                                        let act = slot.team == t;
+                                                        let tcol = color_from_rgb01(player_color(PlayerId(t)));
+                                                        let tb = egui::Button::new(
+                                                            RichText::new(format!("T{}", t + 1))
+                                                                .font(FontId::monospace(8.8))
+                                                                .strong()
+                                                                .color(if act { tcol } else { TEXT_MUTED }),
+                                                        )
+                                                        .min_size(vec2(25.0, 19.0))
+                                                        .fill(if act { with_alpha(tcol, 42) } else { GLASS_BG })
+                                                        .stroke(Stroke::new(
+                                                            if act { 1.1 } else { 0.7 },
+                                                            if act { tcol } else { BORDER_SUBTLE },
+                                                        ));
+                                                        if ui.add(tb).clicked() {
+                                                            slot.team = t;
+                                                        }
+                                                    }
+                                                });
+                                                // Row 3 (AI only): Difficulty & Tactic
+                                                if !is_player {
+                                                    ui.horizontal_wrapped(|ui| {
+                                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                                        for &d in AiDifficulty::all() {
+                                                            let act = slot.ai_difficulty == d;
+                                                            let dcol = ai_difficulty_color(d);
+                                                            let db = egui::Button::new(
+                                                                RichText::new(d.label_de())
+                                                                    .font(FontId::proportional(8.6))
+                                                                    .color(if act { dcol } else { TEXT_MUTED }),
+                                                            )
+                                                            .min_size(vec2(46.0, 18.0))
+                                                            .fill(if act { with_alpha(dcol, 38) } else { GLASS_BG })
+                                                            .stroke(Stroke::new(
+                                                                0.8,
+                                                                if act { dcol } else { BORDER_SUBTLE },
+                                                            ));
+                                                            if ui.add(db).clicked() {
+                                                                slot.ai_difficulty = d;
+                                                            }
+                                                        }
+                                                        ui.separator();
+                                                        egui::ComboBox::from_id_salt(format!(
+                                                            "sp_ai_tactic_{i}"
+                                                        ))
+                                                        .selected_text(
+                                                            RichText::new(&slot.roster_name)
+                                                                .font(FontId::proportional(9.2)),
+                                                        )
+                                                        .width(128.0)
+                                                        .show_ui(ui, |ui| {
+                                                            for &tname in AI_TACTIC_OPTIONS {
+                                                                ui.selectable_value(
+                                                                    &mut slot.roster_name,
+                                                                    tname.to_string(),
+                                                                    tname,
+                                                                );
+                                                            }
+                                                        });
+                                                    });
+                                                }
+                                            }
+                                        });
+                                    ui.add_space(4.0);
+                                }
+                                if let Some(nat) = new_player_nat {
+                                    setup.player_nation = nat;
+                                }
+                                if setup.active_slot_count() == 2 && setup.sp_slots[1].active {
+                                    setup.enemy_nation = setup.sp_slots[1].nation;
+                                }
+                            });
+                    });
+
+                    // RIGHT: Match Rules
+                    ui.vertical(|ui| {
+                        ui.set_width(right_w);
+                        ui.label(
+                            RichText::new("GEFECHTSREGELN")
+                                .font(FontId::proportional(10.0))
+                                .strong()
+                                .color(BRASS_BRIGHT),
+                        );
+                        ui.add_space(4.0);
+                        Frame::new()
+                            .fill(CARD_BG)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(5))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(right_w - 20.0);
+                                if ui
+                                    .checkbox(&mut setup.enable_bp_economy, "BP-Ökonomie & Nachschub")
+                                    .changed()
+                                {
+                                    setup.sp_rules_customized = true;
+                                }
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Start-BP").size(9.6).color(TEXT_SECONDARY));
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in [100.0f32, 250.0, 500.0, 1000.0] {
+                                        let act = (setup.starting_cp - v).abs() < 1.0;
+                                        let b = egui::Button::new(
+                                            RichText::new(format!("{v:.0}"))
+                                                .font(FontId::monospace(9.4))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.starting_cp = v;
+                                            setup.sp_rules_customized = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("BP-Einkommen").size(9.6).color(TEXT_SECONDARY));
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in [0.5f32, 1.0, 1.5, 2.0] {
+                                        let act = (setup.cp_income_mult - v).abs() < 0.05;
+                                        let b = egui::Button::new(
+                                            RichText::new(format!("{v:.1}×"))
+                                                .font(FontId::monospace(9.4))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.cp_income_mult = v;
+                                            setup.sp_rules_customized = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(6.0);
+                                if ui
+                                    .checkbox(&mut setup.fog_of_war, "Nebel des Krieges (Fog of War)")
+                                    .changed()
+                                {
+                                    setup.sp_rules_customized = true;
+                                }
+                                ui.add_space(6.0);
+                                ui.label(RichText::new("Siegpunkte-Ziel").size(9.6).color(TEXT_SECONDARY));
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in [500.0f32, 1000.0, 1500.0, 2500.0] {
+                                        let act = (setup.vp_limit - v).abs() < 1.0;
+                                        let b = egui::Button::new(
+                                            RichText::new(format!("{v:.0}"))
+                                                .font(FontId::monospace(9.4))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.vp_limit = v;
+                                            setup.sp_rules_customized = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Matchdauer (Minuten)").size(9.6).color(TEXT_SECONDARY));
+                                ui.horizontal_wrapped(|ui| {
+                                    for v in [10u16, 15, 20, 30, 45] {
+                                        let act = setup.match_duration_min == v;
+                                        let b = egui::Button::new(
+                                            RichText::new(format!("{v}m"))
+                                                .font(FontId::monospace(9.4))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.match_duration_min = v;
+                                            setup.sp_rules_customized = true;
+                                        }
+                                    }
+                                });
+                                ui.add_space(4.0);
+                                ui.label(RichText::new("Start-Techstufe").size(9.6).color(TEXT_SECONDARY));
+                                ui.horizontal_wrapped(|ui| {
+                                    for (lvl, lbl) in [(0u8, "Stufe 1"), (1, "Stufe 2"), (2, "Stufe 3")] {
+                                        let act = setup.tech_unlocked_start == lvl;
+                                        let b = egui::Button::new(
+                                            RichText::new(lbl)
+                                                .font(FontId::proportional(9.4))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.tech_unlocked_start = lvl;
+                                            setup.sp_rules_customized = true;
+                                        }
+                                    }
+                                });
+                            });
+                    });
+                });
+            });
+        });
+}
+
 fn draw_team_builder_modal(
     ctx: &Context,
     setup: &mut SkirmishSetup,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     custom_presets: &[TeamPreset],
     actions: &mut Vec<UiAction>,
 ) {
     draw_scrim(ctx, "warsim_team_builder_scrim");
-    let cfg = get_nation_cfg(setup.player_nation, deu_cfg, rus_cfg);
+    let cfg = get_nation_cfg(setup.player_nation, nations);
     let accent = color_from_rgb01(cfg.badge.accent_color);
     let screen = ctx.content_rect();
     let modal_w = 960.0_f32.min((screen.width() - 36.0).max(600.0));
@@ -1518,7 +2495,7 @@ fn draw_team_builder_modal(
                     Layout::left_to_right(Align::Center),
                     |ui| {
                         let (fr, _) = ui.allocate_exact_size(vec2(30.0, 18.0), Sense::hover());
-                        draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                        draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
                         ui.vertical(|ui| {
                             ui.spacing_mut().item_spacing.y = 0.0;
                             ui.label(
@@ -2151,7 +3128,7 @@ fn draw_nation_card(ui: &mut egui::Ui, cfg: &NationConfig, width: f32, selected:
     let pad = 9.0;
     let flag_rect =
         Rect::from_min_size(Pos2::new(rect.left() + pad, rect.top() + 11.0), vec2(40.0, 25.0));
-    draw_country_flag(p, flag_rect, cfg.badge.flag_colors);
+    draw_country_flag_styled(p, flag_rect, &cfg.badge);
 
     let (short_name, sub_name) = if let Some((head, tail)) = cfg.display_name.split_once('(') {
         (head.trim(), tail.trim_end_matches(')').trim())
@@ -2313,8 +3290,7 @@ fn hud_owner_accent(
     sim: &SimHudView<'_>,
     owner: PlayerId,
     nation: NationId,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
 ) -> Color32 {
     if sim.is_multiplayer {
         let c = sim
@@ -2324,15 +3300,14 @@ fn hud_owner_accent(
             .map_or_else(|| player_color(owner), |p| p.color);
         color_from_rgb01(c)
     } else {
-        color_from_rgb01(get_nation_cfg(nation, deu_cfg, rus_cfg).badge.accent_color)
+        color_from_rgb01(get_nation_cfg(nation, nations).badge.accent_color)
     }
 }
 
 fn hud_zone_accent(
     sim: &SimHudView<'_>,
     zone: &CaptureZone,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
 ) -> Color32 {
     if sim.is_multiplayer {
         if let Some(op) = zone.owner_player {
@@ -2346,7 +3321,7 @@ fn hud_zone_accent(
         return Color32::from_rgb(156, 170, 184);
     }
     match zone.owner {
-        Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
+        Some(n) => color_from_rgb01(get_nation_cfg(n, nations).badge.accent_color),
         None => Color32::from_rgb(156, 170, 184),
     }
 }
@@ -2359,8 +3334,7 @@ fn hud_zone_accent(
 pub fn build_battle_hud(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     command_mode: CommandMode,
     sim_speed: f32,
@@ -2385,8 +3359,7 @@ pub fn build_battle_hud(
     draw_world_overlay(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         selected,
         view_proj,
         viewport,
@@ -2398,8 +3371,7 @@ pub fn build_battle_hud(
     draw_top_battle_bar(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         sim_speed,
         fps,
         hq_open,
@@ -2409,7 +3381,7 @@ pub fn build_battle_hud(
 
     // 2a. War-Thunder-style Conquest Battle Progress / Ticket Bar.
     if sim.mission_mode == MissionMode::Conquest && !hq_open {
-        draw_conquest_ticket_bar(ctx, sim, deu_cfg, rus_cfg);
+        draw_conquest_ticket_bar(ctx, sim, nations);
     }
 
     // 2b. Defense Prep-Time Countdown Banner.
@@ -2427,23 +3399,21 @@ pub fn build_battle_hud(
     draw_left_tactical_panel(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         selected,
         &command_mode,
         &mut actions,
     );
 
     // 5. Top-Right Combat Log & Overlay Toggles.
-    draw_combat_log_panel(ctx, sim, deu_cfg, rus_cfg, contours, passability, &mut actions);
+    draw_combat_log_panel(ctx, sim, nations, contours, passability, &mut actions);
 
     // 6. Bottom-Center Unit Inspection & Command Card.
     if !selected.is_empty() && !hq_open {
         draw_command_card(
             ctx,
             sim,
-            deu_cfg,
-            rus_cfg,
+            nations,
             selected,
             &command_mode,
             los_active,
@@ -2456,8 +3426,7 @@ pub fn build_battle_hud(
     draw_minimap(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         selected,
         minimap_tex,
         map_size_m,
@@ -2467,7 +3436,7 @@ pub fn build_battle_hud(
 
     // 8. HQ & Techtree Overlay Drawer (works cleanly even when paused).
     if hq_open {
-        draw_hq_drawer(ctx, sim, deu_cfg, rus_cfg, &mut actions);
+        draw_hq_drawer(ctx, sim, nations, &mut actions);
     }
 
     (actions, badge_hits)
@@ -2477,8 +3446,7 @@ pub fn build_battle_hud(
 pub fn draw_sandbox_overlays(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     command_mode: CommandMode,
     view_proj: Mat4,
@@ -2495,8 +3463,7 @@ pub fn draw_sandbox_overlays(
     draw_world_overlay(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         selected,
         view_proj,
         viewport,
@@ -2510,8 +3477,7 @@ pub fn draw_sandbox_overlays(
         draw_command_card(
             ctx,
             sim,
-            deu_cfg,
-            rus_cfg,
+            nations,
             selected,
             &command_mode,
             los_active,
@@ -2522,8 +3488,7 @@ pub fn draw_sandbox_overlays(
     draw_minimap(
         ctx,
         sim,
-        deu_cfg,
-        rus_cfg,
+        nations,
         selected,
         minimap_tex,
         map_size_m,
@@ -2537,8 +3502,7 @@ pub fn draw_sandbox_overlays(
 fn draw_world_overlay(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     view_proj: Mat4,
     viewport: Rect,
@@ -2610,7 +3574,7 @@ fn draw_world_overlay(
 
     // B) Capture zone floating badges.
     for zone in sim.zones {
-        draw_capture_zone_badge(&painter, sim, zone, sim.units, deu_cfg, rus_cfg, view_proj, viewport);
+        draw_capture_zone_badge(&painter, sim, zone, sim.units, nations, view_proj, viewport);
     }
 
     // B2) Deployed temporary bridge markers & HP bars (permanent bridges are indestructible).
@@ -2665,7 +3629,7 @@ fn draw_world_overlay(
         if unit.last_known_timer > 0.0
             && let Some(lkp) = unit.last_known_pos
         {
-            let ac = hud_owner_accent(sim, unit.owner, unit.nation, deu_cfg, rus_cfg);
+            let ac = hud_owner_accent(sim, unit.owner, unit.nation, nations);
             draw_last_known_marker(
                 &painter,
                 [lkp[0], lkp[1] + 4.4, lkp[2]],
@@ -2712,9 +3676,9 @@ fn draw_world_overlay(
         if !hud_is_unit_visible(sim, unit) {
             continue;
         }
-        let cfg = get_nation_cfg(unit.nation, deu_cfg, rus_cfg);
+        let cfg = get_nation_cfg(unit.nation, nations);
         let accent_override = if sim.is_multiplayer {
-            Some(hud_owner_accent(sim, unit.owner, unit.nation, deu_cfg, rus_cfg))
+            Some(hud_owner_accent(sim, unit.owner, unit.nation, nations))
         } else {
             None
         };
@@ -2943,8 +3907,7 @@ fn draw_capture_zone_badge(
     sim: &SimHudView<'_>,
     zone: &CaptureZone,
     units: &[SimUnit],
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     view_proj: Mat4,
     viewport: Rect,
 ) {
@@ -2957,7 +3920,8 @@ fn draw_capture_zone_badge(
         return;
     };
 
-    let owner_col = hud_zone_accent(sim, zone, deu_cfg, rus_cfg);
+    let (n0, n1) = side_nation_pair(sim);
+    let owner_col = hud_zone_accent(sim, zone, nations);
     let border_col = if zone.contested {
         ORDER_ATTACK_MOVE
     } else {
@@ -2982,7 +3946,7 @@ fn draw_capture_zone_badge(
     // Owner flag or neutral diamond stripe.
     let flag_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 4.0), vec2(flag_w, 9.5));
     match zone.owner {
-        Some(n) => draw_country_flag(painter, flag_rect, get_nation_cfg(n, deu_cfg, rus_cfg).badge.flag_colors),
+        Some(n) => draw_country_flag_styled(painter, flag_rect, &get_nation_cfg(n, nations).badge),
         None => {
             painter.rect_filled(flag_rect, CornerRadius::same(1), Color32::from_rgb(68, 78, 90));
             painter.rect_stroke(
@@ -3017,13 +3981,13 @@ fn draw_capture_zone_badge(
             Pos2::new(mid_x, bar_rect.top()),
             Pos2::new(mid_x + prog * bar_rect.width() * 0.5, bar_rect.bottom()),
         );
-        painter.rect_filled(r, CornerRadius::same(1), color_from_rgb01(deu_cfg.badge.accent_color));
+        painter.rect_filled(r, CornerRadius::same(1), color_from_rgb01(nations.get(n0).badge.accent_color));
     } else if prog < -0.01 {
         let r = Rect::from_min_max(
             Pos2::new(mid_x + prog * bar_rect.width() * 0.5, bar_rect.top()),
             Pos2::new(mid_x, bar_rect.bottom()),
         );
-        painter.rect_filled(r, CornerRadius::same(1), color_from_rgb01(rus_cfg.badge.accent_color));
+        painter.rect_filled(r, CornerRadius::same(1), color_from_rgb01(nations.get(n1).badge.accent_color));
     }
     painter.line_segment(
         [
@@ -3115,7 +4079,7 @@ fn draw_unit_world_badge(
 
     // 3-stripe flag.
     let flag_rect = Rect::from_min_size(Pos2::new(rect.left() + 4.0, rect.top() + 3.5), vec2(flag_w, 9.5));
-    draw_country_flag(painter, flag_rect, cfg.badge.flag_colors);
+    draw_country_flag_styled(painter, flag_rect, &cfg.badge);
 
     // Role tag chip.
     let tag_rect = Rect::from_min_size(
@@ -3246,23 +4210,25 @@ fn draw_unit_world_badge(
 fn draw_top_battle_bar(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     sim_speed: f32,
     fps: f32,
     hq_open: bool,
     biome: Biome,
     actions: &mut Vec<UiAction>,
 ) {
+    let (n0, n1) = side_nation_pair(sim);
+    let deu_cfg = nations.get(n0);
+    let rus_cfg = nations.get(n1);
     let alive_deu = sim
         .units
         .iter()
-        .filter(|u| u.alive && u.nation == NationId::Germany)
+        .filter(|u| u.alive && u.nation == n0)
         .count();
     let alive_rus = sim
         .units
         .iter()
-        .filter(|u| u.alive && u.nation == NationId::Russia)
+        .filter(|u| u.alive && u.nation == n1)
         .count();
     let vp_limit = sim.vp_limit.max(1.0);
     let deu_accent = color_from_rgb01(deu_cfg.badge.accent_color);
@@ -3287,9 +4253,75 @@ fn draw_top_battle_bar(
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
 
+                    if sim.is_multiplayer && !sim.players.is_empty() {
+                        let mut teams: std::collections::BTreeMap<u8, (Vec<NationId>, Color32, usize, f32, f32, usize)> =
+                            std::collections::BTreeMap::new();
+                        for p in sim.players {
+                            let alive_p = sim
+                                .units
+                                .iter()
+                                .filter(|u| u.alive && u.owner == p.id)
+                                .count();
+                            let entry = teams.entry(p.team).or_insert_with(|| {
+                                (
+                                    Vec::new(),
+                                    color_from_rgb01(p.color),
+                                    0,
+                                    sim.team_vp.get(p.team as usize).copied().unwrap_or(0.0),
+                                    0.0,
+                                    0,
+                                )
+                            });
+                            entry.0.push(p.nation);
+                            entry.2 += alive_p;
+                            entry.4 += p.strength_pct;
+                            entry.5 += 1;
+                        }
+                        if teams.len() == 2 {
+                            let mut iter = teams.iter();
+                            let (_t0, (nats0, col0, alive0, vp0, sum_s0, cnt0)) = iter.next().unwrap();
+                            let (_t1, (nats1, col1, alive1, vp1, sum_s1, cnt1)) = iter.next().unwrap();
+                            let avg_s0 = (sum_s0 / (*cnt0).max(1) as f32).clamp(0.0, 100.0);
+                            let avg_s1 = (sum_s1 / (*cnt1).max(1) as f32).clamp(0.0, 100.0);
+                            for &nat in nats0.iter().take(3) {
+                                let (fr, _) = ui.allocate_exact_size(vec2(15.0, 10.0), Sense::hover());
+                                draw_country_flag_styled(ui.painter(), fr, &nations.get(nat).badge);
+                            }
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.horizontal(|ui| {
+                                    let val_txt = if use_strength_bar {
+                                        format!("{avg_s0:.0}%")
+                                    } else {
+                                        format!("{vp0:.0}")
+                                    };
+                                    ui.label(RichText::new(val_txt).font(FontId::monospace(12.0)).strong().color(*col0));
+                                    ui.label(RichText::new(format!("({alive0})")).font(FontId::monospace(9.8)).color(TEXT_SECONDARY));
+                                });
+                                let (br, _) = ui.allocate_exact_size(vec2(58.0, 4.0), Sense::hover());
+                                let frac = if use_strength_bar { avg_s0 / 100.0 } else { vp0 / vp_limit };
+                                draw_bar(ui.painter(), br, frac, *col0, Color32::from_rgba_unmultiplied(40, 48, 58, 220));
+                            });
+                            let _ = (col1, alive1, vp1, avg_s1, nats1);
+                        } else {
+                            for (tid, (nats, col, alive_t, vp_t, sum_s, cnt)) in &teams {
+                                let avg_s = (sum_s / (*cnt).max(1) as f32).clamp(0.0, 100.0);
+                                let val_txt = if use_strength_bar {
+                                    format!("T{} {avg_s:.0}% ({alive_t})", tid + 1)
+                                } else {
+                                    format!("T{} {vp_t:.0} ({alive_t})", tid + 1)
+                                };
+                                if let Some(&nat) = nats.first() {
+                                    let (fr, _) = ui.allocate_exact_size(vec2(14.0, 9.0), Sense::hover());
+                                    draw_country_flag_styled(ui.painter(), fr, &nations.get(nat).badge);
+                                }
+                                ui.label(RichText::new(val_txt).font(FontId::monospace(9.4)).strong().color(*col));
+                            }
+                        }
+                    } else {
                     // DEU summary.
                     let (fr, _) = ui.allocate_exact_size(vec2(22.0, 14.0), Sense::hover());
-                    draw_country_flag(ui.painter(), fr, deu_cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), fr, &deu_cfg.badge);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
                         ui.horizontal(|ui| {
@@ -3324,6 +4356,7 @@ fn draw_top_battle_bar(
                             Color32::from_rgba_unmultiplied(40, 48, 58, 220),
                         );
                     });
+                    }
 
                     ui.separator();
 
@@ -3345,7 +4378,7 @@ fn draw_top_battle_bar(
                         zp.text(
                             Pos2::new(rect.center().x, rect.top() + 3.5),
                             Align2::CENTER_TOP,
-                            "GEFECHTSSTÄRKE DEU vs. RUS",
+                            format!("GEFECHTSSTÄRKE {} vs. {}", n0.short_code(), n1.short_code()),
                             FontId::proportional(9.4),
                             BRASS_BRIGHT,
                         );
@@ -3383,7 +4416,7 @@ fn draw_top_battle_bar(
                     } else {
                         for zone in sim.zones {
                             let owner_col = match zone.owner {
-                                Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
+                                Some(n) => color_from_rgb01(get_nation_cfg(n, nations).badge.accent_color),
                                 None => Color32::from_rgb(138, 154, 168),
                             };
                             let border_col = if zone.contested {
@@ -3688,6 +4721,57 @@ fn draw_top_battle_bar(
 
                     ui.separator();
 
+                    if sim.is_multiplayer && !sim.players.is_empty() {
+                        let mut teams: std::collections::BTreeMap<u8, (Vec<NationId>, Color32, usize, f32, f32, usize)> =
+                            std::collections::BTreeMap::new();
+                        for p in sim.players {
+                            let alive_p = sim
+                                .units
+                                .iter()
+                                .filter(|u| u.alive && u.owner == p.id)
+                                .count();
+                            let entry = teams.entry(p.team).or_insert_with(|| {
+                                (
+                                    Vec::new(),
+                                    color_from_rgb01(p.color),
+                                    0,
+                                    sim.team_vp.get(p.team as usize).copied().unwrap_or(0.0),
+                                    0.0,
+                                    0,
+                                )
+                            });
+                            entry.0.push(p.nation);
+                            entry.2 += alive_p;
+                            entry.4 += p.strength_pct;
+                            entry.5 += 1;
+                        }
+                        if teams.len() == 2 {
+                            let (_t1, (nats1, col1, alive1, vp1, sum_s1, cnt1)) = teams.iter().nth(1).unwrap();
+                            let avg_s1 = (sum_s1 / (*cnt1).max(1) as f32).clamp(0.0, 100.0);
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 2.0;
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let val_txt = if use_strength_bar {
+                                        format!("{avg_s1:.0}%")
+                                    } else {
+                                        format!("{vp1:.0}")
+                                    };
+                                    ui.label(RichText::new(val_txt).font(FontId::monospace(12.0)).strong().color(*col1));
+                                    ui.label(RichText::new(format!("({alive1})")).font(FontId::monospace(9.8)).color(TEXT_SECONDARY));
+                                });
+                                let (br, _) = ui.allocate_exact_size(vec2(58.0, 4.0), Sense::hover());
+                                let f = if use_strength_bar { (avg_s1 / 100.0).clamp(0.0, 1.0) } else { (vp1 / vp_limit).clamp(0.0, 1.0) };
+                                ui.painter().rect_filled(br, CornerRadius::same(1), Color32::from_rgba_unmultiplied(40, 48, 58, 220));
+                                if f > 0.005 {
+                                    ui.painter().rect_filled(Rect::from_min_max(Pos2::new(br.right() - br.width() * f, br.top()), br.max), CornerRadius::same(1), *col1);
+                                }
+                            });
+                            for &nat in nats1.iter().take(3) {
+                                let (rfr, _) = ui.allocate_exact_size(vec2(15.0, 10.0), Sense::hover());
+                                draw_country_flag_styled(ui.painter(), rfr, &nations.get(nat).badge);
+                            }
+                        }
+                    } else {
                     // RUS summary.
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 2.0;
@@ -3732,7 +4816,8 @@ fn draw_top_battle_bar(
                         }
                     });
                     let (rfr, _) = ui.allocate_exact_size(vec2(22.0, 14.0), Sense::hover());
-                    draw_country_flag(ui.painter(), rfr, rus_cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), rfr, &rus_cfg.badge);
+                    }
 
                     ui.separator();
 
@@ -3901,8 +4986,7 @@ fn find_taskforce_for_slot<'a>(
 fn draw_left_tactical_panel(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     command_mode: &CommandMode,
     actions: &mut Vec<UiAction>,
@@ -3910,7 +4994,7 @@ fn draw_left_tactical_panel(
     let screen = ctx.content_rect();
     let panel_w = 268.0;
     let max_h = (screen.height() - 122.0).clamp(180.0, 560.0);
-    let cfg = get_nation_cfg(sim.player_nation, deu_cfg, rus_cfg);
+    let cfg = get_nation_cfg(sim.player_nation, nations);
     let accent = color_from_rgb01(cfg.badge.accent_color);
 
     let tab_id = Id::unique("warsim_left_panel_tab");
@@ -3933,7 +5017,7 @@ fn draw_left_tactical_panel(
                 // Tab bar: Züge | Kommandeur.
                 ui.horizontal(|ui| {
                     let (fr, _) = ui.allocate_exact_size(vec2(16.0, 10.5), Sense::hover());
-                    draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
                     ui.spacing_mut().item_spacing.x = 4.0;
                     let tw = (panel_w - 28.0) * 0.5;
                     for (idx, lbl) in [(0usize, "Züge"), (1usize, "Kommandeur")] {
@@ -4056,7 +5140,7 @@ fn draw_platoon_roster_tab(
             StrokeKind::Inside,
         );
         let pf = Rect::from_min_size(Pos2::new(hr.left() + 6.0, hr.top() + 5.5), vec2(14.0, 9.0));
-        draw_country_flag(hp, pf, cfg.badge.flag_colors);
+        draw_country_flag_styled(hp, pf, &cfg.badge);
         hp.text(
             Pos2::new(pf.right() + 5.0, hr.top() + 3.5),
             Align2::LEFT_TOP,
@@ -4645,13 +5729,12 @@ fn draw_commander_tab(
 fn draw_hq_drawer(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     actions: &mut Vec<UiAction>,
 ) {
     draw_scrim(ctx, "warsim_hq_scrim");
 
-    let cfg = get_nation_cfg(sim.player_nation, deu_cfg, rus_cfg);
+    let cfg = get_nation_cfg(sim.player_nation, nations);
     let accent = color_from_rgb01(cfg.badge.accent_color);
     let screen = ctx.content_rect();
     let drawer_w = 820.0_f32.min((screen.width() - 40.0).max(520.0));
@@ -4679,7 +5762,7 @@ fn draw_hq_drawer(
                 // Header bar.
                 ui.horizontal(|ui| {
                     let (fr, _) = ui.allocate_exact_size(vec2(32.0, 20.0), Sense::hover());
-                    draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
                     ui.vertical(|ui| {
                         ui.spacing_mut().item_spacing.y = 0.0;
                         ui.label(
@@ -5649,8 +6732,7 @@ fn draw_hq_upgrade_card(
 fn draw_combat_log_panel(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     contours: bool,
     passability: bool,
     actions: &mut Vec<UiAction>,
@@ -5738,7 +6820,7 @@ fn draw_combat_log_panel(
                             (165 + idx * 18).min(235) as u8
                         };
                         let bar_col = match entry.nation {
-                            Some(n) => color_from_rgb01(get_nation_cfg(n, deu_cfg, rus_cfg).badge.accent_color),
+                            Some(n) => color_from_rgb01(get_nation_cfg(n, nations).badge.accent_color),
                             None => BORDER_STRONG,
                         };
                         ui.horizontal(|ui| {
@@ -5771,8 +6853,7 @@ fn draw_combat_log_panel(
 fn draw_conquest_ticket_bar(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
 ) {
     if sim.is_multiplayer && !sim.players.is_empty() {
         let vp_limit = sim.vp_limit.max(1.0);
@@ -5809,27 +6890,38 @@ fn draw_conquest_ticket_bar(
                     Margin::symmetric(10, 5),
                 )
                 .show(ui, |ui| {
+                    let compact_teams = teams.len() >= 5;
                     ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 12.0;
+                        ui.spacing_mut().item_spacing.x = if compact_teams { 8.0 } else { 12.0 };
                         for (team_id, (names, col, zcnt, vp)) in &teams {
                             let frac = (*vp / vp_limit).clamp(0.0, 1.0);
                             ui.vertical(|ui| {
                                 ui.spacing_mut().item_spacing.y = 2.0;
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 4.0;
+                                    let lbl = if compact_teams {
+                                        format!("T{}", team_id + 1)
+                                    } else {
+                                        format!("T{}: {}", team_id + 1, names.join("+"))
+                                    };
                                     ui.label(
-                                        RichText::new(format!("T{}: {}", team_id + 1, names.join("+")))
-                                            .font(FontId::proportional(9.4))
+                                        RichText::new(lbl)
+                                            .font(FontId::proportional(if compact_teams { 8.8 } else { 9.4 }))
                                             .strong()
                                             .color(*col),
                                     );
                                     ui.label(
-                                        RichText::new(format!("{vp:.0}/{vp_limit:.0} ({zcnt}Z)"))
-                                            .font(FontId::monospace(8.6))
-                                            .color(TEXT_SECONDARY),
+                                        RichText::new(if compact_teams {
+                                            format!("{vp:.0} ({zcnt}Z)")
+                                        } else {
+                                            format!("{vp:.0}/{vp_limit:.0} ({zcnt}Z)")
+                                        })
+                                        .font(FontId::monospace(if compact_teams { 8.0 } else { 8.6 }))
+                                        .color(TEXT_SECONDARY),
                                     );
                                 });
-                                let (br, _) = ui.allocate_exact_size(vec2(124.0, 5.0), Sense::hover());
+                                let bar_w = if compact_teams { 84.0 } else { 124.0 };
+                                let (br, _) = ui.allocate_exact_size(vec2(bar_w, 5.0), Sense::hover());
                                 draw_bar(
                                     ui.painter(),
                                     br,
@@ -5845,6 +6937,9 @@ fn draw_conquest_ticket_bar(
         return;
     }
 
+    let (n0, n1) = side_nation_pair(sim);
+    let deu_cfg = nations.get(n0);
+    let rus_cfg = nations.get(n1);
     let vp_limit = sim.vp_limit.max(1.0);
     let deu_frac = (sim.vp_deu / vp_limit).clamp(0.0, 1.0);
     let rus_frac = (sim.vp_rus / vp_limit).clamp(0.0, 1.0);
@@ -5853,12 +6948,12 @@ fn draw_conquest_ticket_bar(
     let deu_zones = sim
         .zones
         .iter()
-        .filter(|z| z.owner == Some(NationId::Germany))
+        .filter(|z| z.owner == Some(n0))
         .count();
     let rus_zones = sim
         .zones
         .iter()
-        .filter(|z| z.owner == Some(NationId::Russia))
+        .filter(|z| z.owner == Some(n1))
         .count();
     let warn_high = deu_frac >= 0.75 || rus_frac >= 0.75;
     let pulse = if warn_high {
@@ -5899,28 +6994,28 @@ fn draw_conquest_ticket_bar(
             let half_w = (rect.width() - pad * 2.0 - 20.0) * 0.5;
             let mid_x = rect.center().x;
 
-            // Header row: DEU tickets | dominance arrows + zone dots | RUS tickets.
+            // Header row: side 0 tickets | dominance arrows + zone dots | side 1 tickets.
             p.text(
                 Pos2::new(rect.left() + pad, rect.top() + 3.5),
                 Align2::LEFT_TOP,
-                format!("DEU  {:.0}/{:.0}", sim.vp_deu, vp_limit),
+                format!("{}  {:.0}/{:.0}", n0.short_code(), sim.vp_deu, vp_limit),
                 FontId::monospace(9.4),
                 deu_accent,
             );
             p.text(
                 Pos2::new(rect.right() - pad, rect.top() + 3.5),
                 Align2::RIGHT_TOP,
-                format!("{:.0}/{:.0}  RUS", sim.vp_rus, vp_limit),
+                format!("{:.0}/{:.0}  {}", sim.vp_rus, vp_limit, n1.short_code()),
                 FontId::monospace(9.4),
                 rus_accent,
             );
 
             let center_lbl = if deu_zones > rus_zones {
-                "◀ DEU DOMINIERT"
+                format!("◀ {} DOMINIERT", n0.short_code())
             } else if rus_zones > deu_zones {
-                "RUS DOMINIERT ▶"
+                format!("{} DOMINIERT ▶", n1.short_code())
             } else {
-                "EROBERUNG"
+                "EROBERUNG".to_string()
             };
             let center_col = if deu_zones > rus_zones {
                 deu_accent
@@ -5977,9 +7072,9 @@ fn draw_conquest_ticket_bar(
             for (zi, z) in sim.zones.iter().take(3).enumerate() {
                 let dx = mid_x + (zi as f32 - 1.0) * 7.0;
                 let col = match z.owner {
-                    Some(NationId::Germany) => deu_accent,
-                    Some(NationId::Russia) => rus_accent,
-                    None => Color32::from_rgb(122, 134, 146),
+                    Some(n) if n == n0 => deu_accent,
+                    Some(n) if n == n1 => rus_accent,
+                    _ => Color32::from_rgb(122, 134, 146),
                 };
                 p.circle_filled(Pos2::new(dx, track_y + 3.2), 2.5, col);
             }
@@ -5990,8 +7085,7 @@ fn draw_conquest_ticket_bar(
 fn draw_command_card(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     command_mode: &CommandMode,
     los_active: bool,
@@ -6016,7 +7110,7 @@ fn draw_command_card(
     };
 
     let is_friendly = unit.nation == sim.player_nation;
-    let cfg = get_nation_cfg(unit.nation, deu_cfg, rus_cfg);
+    let cfg = get_nation_cfg(unit.nation, nations);
     let accent = color_from_rgb01(cfg.badge.accent_color);
     let screen = ctx.content_rect();
     let card_w = 676.0_f32.min((screen.width() - 520.0).max(460.0));
@@ -6062,7 +7156,7 @@ fn draw_command_card(
                 // Top header row: flag + role + name + callsign + kills + morale.
                 ui.horizontal(|ui| {
                     let (fr, _) = ui.allocate_exact_size(vec2(26.0, 16.0), Sense::hover());
-                    draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
 
                     let rc = role_color(unit.archetype.role);
                     let role_txt = unit.archetype.role.short_tag_de();
@@ -6855,8 +7949,7 @@ fn draw_command_card(
 fn draw_minimap(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     selected: &[UnitId],
     minimap_tex: Option<egui::TextureId>,
     map_size_m: f32,
@@ -6930,13 +8023,37 @@ fn draw_minimap(
                     };
 
                     // Subtle Homebase HQ markers & runways.
+                    if sim.is_multiplayer && !sim.players.is_empty() {
+                        for pl in sim.players {
+                            let hb = &pl.homebase;
+                            let hcol = color_from_rgb01(pl.color);
+                            let rs = to_mini(hb.runway_start);
+                            let re = to_mini(hb.runway_end);
+                            if (re - rs).length_sq() > 1.0 {
+                                p.line_segment([rs, re], Stroke::new(2.0, with_alpha(hcol, 115)));
+                            }
+                            let hc = to_mini(hb.center);
+                            let hr = Rect::from_center_size(hc, vec2(15.0, 10.0));
+                            p.rect(
+                                hr,
+                                CornerRadius::same(2),
+                                Color32::from_rgba_unmultiplied(12, 16, 22, 198),
+                                Stroke::new(0.9, with_alpha(hcol, 185)),
+                                StrokeKind::Inside,
+                            );
+                            p.text(
+                                hc,
+                                Align2::CENTER_CENTER,
+                                format!("P{}", pl.id.0 + 1),
+                                FontId::monospace(7.0),
+                                with_alpha(hcol, 235),
+                            );
+                        }
+                    } else {
+                    let (n0, n1) = side_nation_pair(sim);
                     for hb in sim.homebases {
-                        let nation = if hb.side == 0 {
-                            NationId::Germany
-                        } else {
-                            NationId::Russia
-                        };
-                        let hcol = color_from_rgb01(get_nation_cfg(nation, deu_cfg, rus_cfg).badge.accent_color);
+                        let nation = if hb.side == 0 { n0 } else { n1 };
+                        let hcol = color_from_rgb01(get_nation_cfg(nation, nations).badge.accent_color);
                         let rs = to_mini(hb.runway_start);
                         let re = to_mini(hb.runway_end);
                         if (re - rs).length_sq() > 1.0 {
@@ -6958,6 +8075,7 @@ fn draw_minimap(
                             FontId::monospace(7.2),
                             with_alpha(hcol, 235),
                         );
+                    }
                     }
 
                     // Subtle player taskforce objective markers.
@@ -7054,7 +8172,7 @@ fn draw_minimap(
                     for zone in sim.zones {
                         let c = to_mini(zone.center);
                         let r = ((zone.radius_m / map_span) * size).max(6.0);
-                        let zcol = hud_zone_accent(sim, zone, deu_cfg, rus_cfg);
+                        let zcol = hud_zone_accent(sim, zone, nations);
                         p.circle_filled(c, r, with_alpha(zcol, 48));
                         p.circle_stroke(
                             c,
@@ -7081,7 +8199,7 @@ fn draw_minimap(
                         if u.last_known_timer > 0.0
                             && let Some(lkp) = u.last_known_pos
                         {
-                            let ec = hud_owner_accent(sim, u.owner, u.nation, deu_cfg, rus_cfg);
+                            let ec = hud_owner_accent(sim, u.owner, u.nation, nations);
                             p.circle_filled(to_mini([lkp[0], lkp[2]]), 2.2, with_alpha(ec, 125));
                         }
                     }
@@ -7095,7 +8213,7 @@ fn draw_minimap(
                             continue;
                         }
                         let pt = to_mini([u.pos[0], u.pos[2]]);
-                        let col = hud_owner_accent(sim, u.owner, u.nation, deu_cfg, rus_cfg);
+                        let col = hud_owner_accent(sim, u.owner, u.nation, nations);
                         let is_sel = selected.contains(&u.id);
                         match u.archetype.role {
                             UnitRole::AttackHelicopter => {
@@ -7418,8 +8536,8 @@ pub fn build_pause_menu(
 pub fn build_after_action(
     ctx: &Context,
     sim: &SimHudView<'_>,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
+    is_lan: bool,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     draw_scrim(ctx, "warsim_aar_scrim");
@@ -7497,14 +8615,14 @@ pub fn build_after_action(
                                 let pcol = color_from_rgb01(p.color);
                                 let surv = sim.units.iter().filter(|u| u.alive && u.owner == p.id).count();
                                 let tvp = sim.team_vp.get(p.team as usize).copied().unwrap_or(0.0);
-                                let cfg = get_nation_cfg(p.nation, deu_cfg, rus_cfg);
+                                let cfg = get_nation_cfg(p.nation, nations);
                                 ui.horizontal(|ui| {
                                     ui.horizontal(|ui| {
                                         ui.set_width(170.0);
                                         let (sw, _) = ui.allocate_exact_size(vec2(4.0, 14.0), Sense::hover());
                                         ui.painter().rect_filled(sw, CornerRadius::same(1), pcol);
                                         let (fr, _) = ui.allocate_exact_size(vec2(16.0, 10.0), Sense::hover());
-                                        draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                                        draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
                                         ui.label(RichText::new(&p.name).size(11.2).strong().color(if p.id == sim.local_player_id { BRASS_BRIGHT } else { TEXT_PRIMARY }));
                                     });
                                     ui.add_sized(vec2(52.0, 18.0), egui::Label::new(RichText::new(format!("T{}", p.team + 1)).font(FontId::monospace(10.5)).color(pcol)));
@@ -7520,8 +8638,13 @@ pub fn build_after_action(
                     let bw = (w - 10.0) * 0.5;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
-                        let lobby_btn = egui::Button::new(
-                            RichText::new("Zurück zur Lobby")
+                        let primary_lbl = if is_lan {
+                            "Zurück zur Lobby"
+                        } else {
+                            "Erneut spielen"
+                        };
+                        let primary_btn = egui::Button::new(
+                            RichText::new(primary_lbl)
                                 .size(13.0)
                                 .strong()
                                 .color(Color32::from_rgb(16, 18, 22)),
@@ -7529,8 +8652,12 @@ pub fn build_after_action(
                         .min_size(vec2(bw, 36.0))
                         .fill(Color32::from_rgb(206, 162, 54))
                         .stroke(Stroke::new(1.2, BRASS_BRIGHT));
-                        if ui.add(lobby_btn).clicked() {
-                            actions.push(UiAction::ReturnToMpLobby);
+                        if ui.add(primary_btn).clicked() {
+                            actions.push(if is_lan {
+                                UiAction::ReturnToMpLobby
+                            } else {
+                                UiAction::RestartBattle
+                            });
                         }
                         let menu_btn = egui::Button::new(
                             RichText::new("Hauptmenü").size(13.0).color(TEXT_PRIMARY),
@@ -7547,25 +8674,28 @@ pub fn build_after_action(
         return actions;
     }
 
+    let (n0, n1) = side_nation_pair(sim);
+    let deu_cfg = nations.get(n0);
+    let rus_cfg = nations.get(n1);
     let surviving_deu = sim
         .units
         .iter()
-        .filter(|u| u.alive && u.nation == NationId::Germany)
+        .filter(|u| u.alive && u.nation == n0)
         .count();
     let surviving_rus = sim
         .units
         .iter()
-        .filter(|u| u.alive && u.nation == NationId::Russia)
+        .filter(|u| u.alive && u.nation == n1)
         .count();
     let zones_deu = sim
         .zones
         .iter()
-        .filter(|z| z.owner == Some(NationId::Germany))
+        .filter(|z| z.owner == Some(n0))
         .count();
     let zones_rus = sim
         .zones
         .iter()
-        .filter(|z| z.owner == Some(NationId::Russia))
+        .filter(|z| z.owner == Some(n1))
         .count();
     let top_unit = sim
         .units
@@ -7597,17 +8727,17 @@ pub fn build_after_action(
                         match win_nation {
                             Some(n) => {
                                 let (fr, _) = ui.allocate_exact_size(flag_sz, Sense::hover());
-                                draw_country_flag(
+                                draw_country_flag_styled(
                                     ui.painter(),
                                     fr,
-                                    get_nation_cfg(n, deu_cfg, rus_cfg).badge.flag_colors,
+                                    &get_nation_cfg(n, nations).badge,
                                 );
                             }
                             None => {
                                 let (fl, _) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::hover());
-                                draw_country_flag(ui.painter(), fl, deu_cfg.badge.flag_colors);
+                                draw_country_flag_styled(ui.painter(), fl, &deu_cfg.badge);
                                 let (fr, _) = ui.allocate_exact_size(vec2(34.0, 20.0), Sense::hover());
-                                draw_country_flag(ui.painter(), fr, rus_cfg.badge.flag_colors);
+                                draw_country_flag_styled(ui.painter(), fr, &rus_cfg.badge);
                             }
                         }
                         ui.add_space(6.0);
@@ -7646,7 +8776,7 @@ pub fn build_after_action(
                 let vp_limit = sim.vp_limit.max(1.0);
                 ui.horizontal(|ui| {
                     let (df, _) = ui.allocate_exact_size(vec2(26.0, 16.0), Sense::hover());
-                    draw_country_flag(ui.painter(), df, deu_cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), df, &deu_cfg.badge);
                     let (left_lbl, right_lbl, df_frac, rf_frac) = if !sim.uses_live_economy {
                         (
                             format!("{:.0}%", sim.strength_deu_pct.clamp(0.0, 100.0)),
@@ -7699,7 +8829,7 @@ pub fn build_after_action(
                             .color(rus_accent),
                     );
                     let (rf, _) = ui.allocate_exact_size(vec2(26.0, 16.0), Sense::hover());
-                    draw_country_flag(ui.painter(), rf, rus_cfg.badge.flag_colors);
+                    draw_country_flag_styled(ui.painter(), rf, &rus_cfg.badge);
                 });
 
                 ui.add_space(12.0);
@@ -7895,7 +9025,7 @@ pub fn build_direct_control_hud(
                 |ui| {
                     ui.horizontal(|ui| {
                         let (fr, _) = ui.allocate_exact_size(vec2(22.0, 14.0), Sense::hover());
-                        draw_country_flag(ui.painter(), fr, cfg.badge.flag_colors);
+                        draw_country_flag_styled(ui.painter(), fr, &cfg.badge);
                         ui.label(
                             RichText::new(format!("DIREKTSTEUERUNG  |  {hdg:03.0}°  |  {:.0} FPS", fps))
                                 .font(FontId::monospace(11.5))
@@ -8000,19 +9130,17 @@ pub fn build_direct_control_hud(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use warsim_core::{load_nation_from_str, MapData, SimWorld};
+    use warsim_core::{MapData, SimWorld};
 
-    fn test_nations() -> (NationConfig, NationConfig) {
-        let deu = load_nation_from_str(include_str!("../../../data/nations/germany.ron"))
-            .expect("germany.ron");
-        let rus = load_nation_from_str(include_str!("../../../data/nations/russia.ron"))
-            .expect("russia.ron");
-        (deu, rus)
+    fn test_nations() -> NationCatalog {
+        NationCatalog::load_from_dir("../../data/nations").expect("load 5 nations")
     }
 
     #[test]
     fn headless_ui_hq_and_commander_layout_sane() {
-        let (deu, rus) = test_nations();
+        let nations = test_nations();
+        let deu = nations.get(NationId::Germany).clone();
+        let rus = nations.get(NationId::Russia).clone();
         let map = MapData::flat(77, 4096.0, 65, 128, 10.0);
         let mut sim = SimWorld::new_battle(
             &map,
@@ -8036,6 +9164,7 @@ mod tests {
             .expect("preset");
         let mut setup = SkirmishSetup {
             player_nation: NationId::Germany,
+            enemy_nation: NationId::Russia,
             era: Era::ClassicModern,
             scale: BattleScale::Medium,
             seed: 77,
@@ -8049,6 +9178,19 @@ mod tests {
             roster: init_preset.roster,
             roster_name: init_preset.name,
             roster_customized: false,
+            sp_slots: SkirmishSetup::default_sp_slots(
+                NationId::Germany,
+                NationId::Russia,
+                AiDifficulty::Hard,
+            ),
+            sp_rules_customized: false,
+            enable_bp_economy: true,
+            starting_cp: 250.0,
+            cp_income_mult: 1.0,
+            fog_of_war: true,
+            vp_limit: 1000.0,
+            match_duration_min: 20,
+            tech_unlocked_start: 0,
         };
 
         // 1. Main menu + Team-Builder modal pass (2 frames so Area settles).
@@ -8057,12 +9199,12 @@ mod tests {
             ..Default::default()
         };
         let mut out_menu = ctx.run_ui(input.clone(), |ui| {
-            let _ = build_main_menu(ui.ctx(), &mut setup, &deu, &rus, &[], true);
+            let _ = build_main_menu(ui.ctx(), &mut setup, &nations, &[], true, false);
         });
         out_menu.textures_delta.clear();
         input.time = Some(0.2);
         let mut out_menu = ctx.run_ui(input.clone(), |ui| {
-            let _ = build_main_menu(ui.ctx(), &mut setup, &deu, &rus, &[], true);
+            let _ = build_main_menu(ui.ctx(), &mut setup, &nations, &[], true, false);
         });
         out_menu.textures_delta.clear();
         let mut saw_team_modal = false;
@@ -8094,8 +9236,7 @@ mod tests {
             let _ = build_battle_hud(
                 ui.ctx(),
                 &hud,
-                &deu,
-                &rus,
+                &nations,
                 &[],
                 CommandMode::None,
                 1.0,
@@ -8120,8 +9261,7 @@ mod tests {
             let _ = build_battle_hud(
                 ui.ctx(),
                 &hud,
-                &deu,
-                &rus,
+                &nations,
                 &[],
                 CommandMode::None,
                 1.0,
@@ -8191,8 +9331,7 @@ mod tests {
             let _ = build_battle_hud(
                 ui.ctx(),
                 &hud,
-                &deu,
-                &rus,
+                &nations,
                 &[],
                 CommandMode::None,
                 1.0,
@@ -8236,8 +9375,7 @@ mod tests {
             let _ = build_battle_hud(
                 ui.ctx(),
                 &hud_a,
-                &deu,
-                &rus,
+                &nations,
                 &[],
                 CommandMode::None,
                 1.0,
@@ -8258,5 +9396,83 @@ mod tests {
         });
         out_assault.textures_delta.clear();
         assert!(!out_assault.shapes.is_empty(), "Assault Support drawer must produce shapes");
+
+        // 5. SP Battle Configurator modal pass (3v3 quick setup inside 1280x720).
+        setup.apply_quick_sp_setup(QuickSpSetup::Team3v3);
+        assert_eq!(setup.active_slot_count(), 6);
+        assert_eq!(setup.format_summary_de(), "3v3");
+        let mut sp_in = egui::RawInput {
+            screen_rect: Some(viewport),
+            time: Some(2.0),
+            ..Default::default()
+        };
+        let mut out_sp = ctx.run_ui(sp_in.clone(), |ui| {
+            let _ = build_main_menu(ui.ctx(), &mut setup, &nations, &[], false, true);
+        });
+        out_sp.textures_delta.clear();
+        sp_in.time = Some(2.2);
+        let mut out_sp = ctx.run_ui(sp_in.clone(), |ui| {
+            let _ = build_main_menu(ui.ctx(), &mut setup, &nations, &[], false, true);
+        });
+        out_sp.textures_delta.clear();
+        for cs in &out_sp.shapes {
+            if let egui::Shape::Rect(r) = &cs.shape {
+                let vis = r.rect.intersect(cs.clip_rect);
+                if vis.is_positive() {
+                    assert!(
+                        vis.right() <= viewport.right() + 4.0 && vis.bottom() <= viewport.bottom() + 4.0,
+                        "SP battle config modal overflowed viewport: vis={vis:?}"
+                    );
+                }
+            }
+        }
+
+        // 6. 6-slot 3v3 Battle HUD & SP multi-faction After-Action pass.
+        let rules_3v3 = warsim_core::MatchRules {
+            scale: BattleScale::Tiny,
+            mission_mode: MissionMode::Conquest,
+            ..warsim_core::MatchRules::default()
+        };
+        let sim_3v3 = SimWorld::new_multiplayer_battle_full(
+            &map,
+            PlayerId(0),
+            nations.clone(),
+            rules_3v3,
+            &setup.sp_slots,
+        );
+        let hud_3v3 = sim_3v3.hud_view();
+        sp_in.time = Some(2.5);
+        let mut out_3v3 = ctx.run_ui(sp_in.clone(), |ui| {
+            let _ = build_battle_hud(
+                ui.ctx(),
+                &hud_3v3,
+                &nations,
+                &[],
+                CommandMode::None,
+                1.0,
+                60.0,
+                Mat4::IDENTITY,
+                viewport,
+                None,
+                None,
+                map.size_m,
+                [2048.0, 2048.0],
+                false,
+                false,
+                false,
+                false,
+                Biome::CentralEuropeSummer,
+                FormationKind::Line,
+            );
+        });
+        out_3v3.textures_delta.clear();
+        assert!(!out_3v3.shapes.is_empty());
+
+        sp_in.time = Some(2.8);
+        let mut out_aar = ctx.run_ui(sp_in, |ui| {
+            let _ = build_after_action(ui.ctx(), &hud_3v3, &nations, false);
+        });
+        out_aar.textures_delta.clear();
+        assert!(!out_aar.shapes.is_empty());
     }
 }

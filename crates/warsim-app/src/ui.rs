@@ -2,8 +2,9 @@ use egui::{
     Align2, Color32, Context, CornerRadius, FontId, Frame, Margin, Pos2, Rect, RichText,
     ScrollArea, Sense, Stroke, StrokeKind, vec2,
 };
+use crate::menu_ui::draw_country_flag_styled;
 use warsim_core::{
-    AiDifficulty, Biome, LosResult, MapData, MapSizePreset, NationConfig, NationId, SimHudView,
+    AiDifficulty, Biome, LosResult, MapData, MapSizePreset, NationCatalog, NationId, SimHudView,
     TechUpgradeId, WeatherKind,
 };
 use warsim_mapgen::MapGenConfig;
@@ -101,33 +102,6 @@ pub enum CameraBookmark {
     HilltopRuin,
 }
 
-fn draw_flag(painter: &egui::Painter, rect: Rect, colors: [[f32; 3]; 3]) {
-    let sh = rect.height() / 3.0;
-    for (i, fc) in colors.iter().enumerate() {
-        let top = rect.top() + i as f32 * sh;
-        let bot = if i == 2 {
-            rect.bottom()
-        } else {
-            rect.top() + (i + 1) as f32 * sh
-        };
-        painter.rect_filled(
-            Rect::from_min_max(Pos2::new(rect.left(), top), Pos2::new(rect.right(), bot)),
-            CornerRadius::ZERO,
-            Color32::from_rgb(
-                (fc[0].clamp(0.0, 1.0) * 255.0) as u8,
-                (fc[1].clamp(0.0, 1.0) * 255.0) as u8,
-                (fc[2].clamp(0.0, 1.0) * 255.0) as u8,
-            ),
-        );
-    }
-    painter.rect_stroke(
-        rect,
-        CornerRadius::ZERO,
-        Stroke::new(0.7, Color32::from_rgba_unmultiplied(255, 255, 255, 70)),
-        StrokeKind::Inside,
-    );
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn build_hud(
     ctx: &Context,
@@ -136,8 +110,7 @@ pub fn build_hud(
     tree_count: usize,
     building_count: usize,
     bridge_count: usize,
-    deu_cfg: &NationConfig,
-    rus_cfg: &NationConfig,
+    nations: &NationCatalog,
     sim_view: Option<&SimHudView<'_>>,
     sim_tech_rus: Option<&warsim_core::TechTreeState>,
     sim_ai_deu: bool,
@@ -162,10 +135,7 @@ pub fn build_hud(
     }
 
     // Ensure selected archetype belongs to spawn_nation.
-    let active_cfg = match ui_state.sandbox.spawn_nation {
-        NationId::Germany => deu_cfg,
-        NationId::Russia => rus_cfg,
-    };
+    let active_cfg = nations.get(ui_state.sandbox.spawn_nation);
     if !active_cfg
         .units
         .iter()
@@ -228,7 +198,7 @@ pub fn build_hud(
     // Top-center active brush hint pill.
     let (hint_txt, hint_col) = match ui_state.sandbox.tool {
         SandboxToolMode::Command => (
-            "BEFEHLSMODUS — Auswahl & Befehle (DEU & RUS frei steuerbar) · [V] Ich-Perspektive".to_string(),
+            "BEFEHLSMODUS — Auswahl & Befehle (alle Nationen frei steuerbar) · [V] Ich-Perspektive".to_string(),
             green,
         ),
         SandboxToolMode::SpawnUnit => {
@@ -237,10 +207,7 @@ pub fn build_hud(
                 .iter()
                 .find(|u| u.id == ui_state.sandbox.spawn_archetype_id)
                 .map_or("Einheit", |u| u.name.as_str());
-            let nat = match ui_state.sandbox.spawn_nation {
-                NationId::Germany => "DEU",
-                NationId::Russia => "RUS",
-            };
+            let nat = ui_state.sandbox.spawn_nation.short_code();
             (
                 format!(
                     "SPAWN-PINSEL: {nat} {} (×{}) — Linksklick platziert | Rechtsklick = Befehlen",
@@ -254,10 +221,7 @@ pub fn build_hud(
             red,
         ),
         SandboxToolMode::SpawnDrone => {
-            let nat = match ui_state.sandbox.spawn_nation {
-                NationId::Germany => "DEU",
-                NationId::Russia => "RUS",
-            };
+            let nat = ui_state.sandbox.spawn_nation.short_code();
             (
                 format!("DROHNEN-TEST ({nat}) — Linksklick startet Drohne über Zielpunkt (35 s / 380 m)"),
                 cyan,
@@ -387,16 +351,17 @@ pub fn build_hud(
                                     });
                                     ui.add_space(6.0);
 
-                                    // Nation selector with 3-stripe flags (no NATO APP-6 symbols).
+                                    // Nation selector with authentic vector flags (no NATO APP-6 symbols).
                                     ui.horizontal(|ui| {
-                                        let nw = (dock_w - 10.0) * 0.5;
-                                        for (nat, cfg, lbl) in [
-                                            (NationId::Germany, deu_cfg, "DEU"),
-                                            (NationId::Russia, rus_cfg, "RUS"),
-                                        ] {
+                                        ui.spacing_mut().item_spacing.x = 3.0;
+                                        let all_n = NationId::all();
+                                        let nw = (dock_w - 3.0 * (all_n.len() as f32 - 1.0))
+                                            / all_n.len() as f32;
+                                        for &nat in all_n {
+                                            let cfg = nations.get(nat);
                                             let sel = ui_state.sandbox.spawn_nation == nat;
                                             let (rect, resp) = ui.allocate_exact_size(
-                                                vec2(nw, 26.0),
+                                                vec2(nw, 34.0),
                                                 Sense::click(),
                                             );
                                             ui.painter().rect_filled(
@@ -413,19 +378,23 @@ pub fn build_hud(
                                                 ),
                                                 StrokeKind::Inside,
                                             );
-                                            let flag_r = Rect::from_min_size(
-                                                Pos2::new(rect.left() + 8.0, rect.center().y - 6.0),
+                                            let flag_r = Rect::from_center_size(
+                                                Pos2::new(rect.center().x, rect.top() + 11.0),
                                                 vec2(20.0, 12.0),
                                             );
-                                            draw_flag(ui.painter(), flag_r, cfg.badge.flag_colors);
+                                            draw_country_flag_styled(
+                                                ui.painter(),
+                                                flag_r,
+                                                &cfg.badge,
+                                            );
                                             ui.painter().text(
-                                                Pos2::new(flag_r.right() + 8.0, rect.center().y),
-                                                Align2::LEFT_CENTER,
-                                                format!("{lbl} ({})", cfg.short_code),
-                                                FontId::proportional(11.0),
+                                                Pos2::new(rect.center().x, rect.bottom() - 8.0),
+                                                Align2::CENTER_CENTER,
+                                                nat.short_code(),
+                                                FontId::monospace(9.2),
                                                 if sel { brass_bright } else { Color32::WHITE },
                                             );
-                                            if resp.clicked() {
+                                            if resp.on_hover_text(&cfg.display_name).clicked() {
                                                 ui_state.sandbox.spawn_nation = nat;
                                                 if let Some(first) = cfg.units.first() {
                                                     ui_state.sandbox.spawn_archetype_id =
@@ -548,28 +517,20 @@ pub fn build_hud(
                                     }
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        let bw = (dock_w - 18.0) / 3.0;
+                                        let bw = (dock_w - 12.0) * 0.5;
+                                        let sp_nat = ui_state.sandbox.spawn_nation;
                                         if ui
                                             .add(
                                                 egui::Button::new(
-                                                    RichText::new("DEU leer").size(10.0).color(red),
+                                                    RichText::new(format!("{} leer", sp_nat.short_code()))
+                                                        .size(10.0)
+                                                        .color(red),
                                                 )
                                                 .min_size(vec2(bw, 24.0)),
                                             )
                                             .clicked()
                                         {
-                                            actions.clear_units = Some(Some(NationId::Germany));
-                                        }
-                                        if ui
-                                            .add(
-                                                egui::Button::new(
-                                                    RichText::new("RUS leer").size(10.0).color(red),
-                                                )
-                                                .min_size(vec2(bw, 24.0)),
-                                            )
-                                            .clicked()
-                                        {
-                                            actions.clear_units = Some(Some(NationId::Russia));
+                                            actions.clear_units = Some(Some(sp_nat));
                                         }
                                         if ui
                                             .add(
@@ -590,22 +551,30 @@ pub fn build_hud(
                                 SandboxTab::AiBalance => {
                                     // Live counts header.
                                     if let Some(sv) = sim_view {
-                                        let deu_n = sv
-                                            .units
+                                        let n0 = sv.side_nations[0];
+                                        let n1 = sv.side_nations[1];
+                                        let counts_str: Vec<String> = NationId::all()
                                             .iter()
-                                            .filter(|u| u.alive && u.nation == NationId::Germany)
-                                            .count();
-                                        let rus_n = sv
-                                            .units
-                                            .iter()
-                                            .filter(|u| u.alive && u.nation == NationId::Russia)
-                                            .count();
+                                            .filter_map(|&nat| {
+                                                let cnt = sv
+                                                    .units
+                                                    .iter()
+                                                    .filter(|u| u.alive && u.nation == nat)
+                                                    .count();
+                                                if cnt > 0 || nat == n0 || nat == n1 {
+                                                    Some(format!("{}: {cnt}", nat.short_code()))
+                                                } else {
+                                                    None
+                                                }
+                                            })
+                                            .collect();
                                         ui.label(
                                             RichText::new(format!(
-                                                "DEU: {deu_n}  |  RUS: {rus_n}  |  Geschosse: {proj_count}  |  Drohnen: {}",
+                                                "{}  |  Proj: {proj_count}  |  Drohnen: {}",
+                                                counts_str.join(" · "),
                                                 sv.drones.len()
                                             ))
-                                            .font(FontId::monospace(9.8))
+                                            .font(FontId::monospace(9.5))
                                             .color(cyan),
                                         );
                                         ui.separator();
@@ -613,11 +582,23 @@ pub fn build_hud(
                                         let mut ai_d = sim_ai_deu;
                                         let mut ai_r = sim_ai_rus;
                                         ui.horizontal(|ui| {
-                                            if ui.checkbox(&mut ai_d, "KI DEU aktiv").changed() {
-                                                actions.set_ai = Some((NationId::Germany, ai_d));
+                                            if ui
+                                                .checkbox(
+                                                    &mut ai_d,
+                                                    format!("KI {} aktiv", n0.short_code()),
+                                                )
+                                                .changed()
+                                            {
+                                                actions.set_ai = Some((n0, ai_d));
                                             }
-                                            if ui.checkbox(&mut ai_r, "KI RUS aktiv").changed() {
-                                                actions.set_ai = Some((NationId::Russia, ai_r));
+                                            if ui
+                                                .checkbox(
+                                                    &mut ai_r,
+                                                    format!("KI {} aktiv", n1.short_code()),
+                                                )
+                                                .changed()
+                                            {
+                                                actions.set_ai = Some((n1, ai_r));
                                             }
                                         });
                                         let mut fow = sv.fog_of_war_enabled;
@@ -715,10 +696,13 @@ pub fn build_hud(
 
                                         ui.separator();
                                         ui.label(
-                                            RichText::new("DOKTRINEN FREI TOGGLEN (DEU)")
-                                                .font(FontId::proportional(9.8))
-                                                .strong()
-                                                .color(brass_bright),
+                                            RichText::new(format!(
+                                                "DOKTRINEN FREI TOGGLEN ({})",
+                                                sv.side_nations[0].short_code()
+                                            ))
+                                            .font(FontId::proportional(9.8))
+                                            .strong()
+                                            .color(brass_bright),
                                         );
                                         ui.horizontal_wrapped(|ui| {
                                             for &upg in TechUpgradeId::all() {
@@ -745,10 +729,13 @@ pub fn build_hud(
                                         if let Some(rus_tech) = sim_tech_rus {
                                             ui.add_space(4.0);
                                             ui.label(
-                                                RichText::new("DOKTRINEN FREI TOGGLEN (RUS)")
-                                                    .font(FontId::proportional(9.8))
-                                                    .strong()
-                                                    .color(brass_bright),
+                                                RichText::new(format!(
+                                                    "DOKTRINEN FREI TOGGLEN ({})",
+                                                    sv.side_nations[1].short_code()
+                                                ))
+                                                .font(FontId::proportional(9.8))
+                                                .strong()
+                                                .color(brass_bright),
                                             );
                                             ui.horizontal_wrapped(|ui| {
                                                 for &upg in TechUpgradeId::all() {
@@ -768,7 +755,7 @@ pub fn build_hud(
                                                     });
                                                     if ui.add(b).clicked() {
                                                         actions.toggle_doctrine =
-                                                            Some((NationId::Russia, upg));
+                                                            Some((sv.side_nations[1], upg));
                                                     }
                                                 }
                                             });

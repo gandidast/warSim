@@ -49,9 +49,11 @@ if ([string]::IsNullOrWhiteSpace($Notes)) {
     $Notes = "WarSim $tag"
 }
 
-$running = Get-Process warsim-app -ErrorAction SilentlyContinue
+$running = Get-Process warsim-app -ErrorAction SilentlyContinue | Where-Object {
+    try { $_.Path -and $_.Path.StartsWith($PSScriptRoot, [System.StringComparison]::OrdinalIgnoreCase) } catch { $false }
+}
 if ($running) {
-    throw "warsim-app.exe läuft noch (PID $($running.Id -join ', ')). Bitte zuerst schließen!"
+    throw "warsim-app.exe läuft noch im Projektordner (PID $($running.Id -join ', ')). Bitte zuerst schließen!"
 }
 
 if (-not [string]::IsNullOrWhiteSpace($Repo)) {

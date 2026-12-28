@@ -4,12 +4,14 @@ use flate2::Compression;
 use serde::{Deserialize, Serialize};
 use std::io::{Error, ErrorKind, Read, Result, Write};
 use std::net::IpAddr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 use warsim_core::{
     BattleScale, Biome, MapSizePreset, MapType, MatchRules, MissionMode, NationId,
     NetWorldSnapshot, PlayerCommand, PlayerId, PlayerSlotConfig, TeamRoster,
 };
 
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 pub const LAN_DISCOVERY_PORT: u16 = 37910;
 pub const DEFAULT_GAME_PORT: u16 = 37911;
 pub const MAX_FRAME_BYTES: usize = 16 * 1024 * 1024;
@@ -127,6 +129,67 @@ pub fn read_frame<R: Read, T: for<'de> Deserialize<'de>>(r: &mut R) -> Result<T>
     }
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload)?;
+    bincode::deserialize(&payload)
+        .map_err(|e| Error::new(ErrorKind::InvalidData, format!("bincode decode: {e}")))
+}
+
+fn read_exact_interruptible<R: Read>(
+    r: &mut R,
+    mut buf: &mut [u8],
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+    last_activity: &mut Instant,
+) -> Result<()> {
+    while !buf.is_empty() {
+        if stop.load(Ordering::Relaxed) {
+            return Err(Error::new(ErrorKind::Interrupted, "stopped"));
+        }
+        match r.read(buf) {
+            Ok(0) => {
+                return Err(Error::new(
+                    ErrorKind::UnexpectedEof,
+                    "connection closed by peer",
+                ));
+            }
+            Ok(n) => {
+                *last_activity = Instant::now();
+                buf = &mut buf[n..];
+            }
+            Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) =>
+            {
+                if last_activity.elapsed() >= idle_timeout {
+                    return Err(Error::new(
+                        ErrorKind::TimedOut,
+                        "connection idle timeout",
+                    ));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+/// Reads a framed message while honoring `stop` and an inactivity watchdog without losing partial reads.
+pub fn read_frame_interruptible<R: Read, T: for<'de> Deserialize<'de>>(
+    r: &mut R,
+    stop: &AtomicBool,
+    idle_timeout: Duration,
+    last_activity: &mut Instant,
+) -> Result<T> {
+    let mut len_buf = [0u8; 4];
+    read_exact_interruptible(r, &mut len_buf, stop, idle_timeout, last_activity)?;
+    let len = u32::from_le_bytes(len_buf) as usize;
+    if len > MAX_FRAME_BYTES {
+        return Err(Error::new(
+            ErrorKind::InvalidData,
+            format!("incoming frame exceeds limit: {len} bytes"),
+        ));
+    }
+    let mut payload = vec![0u8; len];
+    read_exact_interruptible(r, &mut payload, stop, idle_timeout, last_activity)?;
     bincode::deserialize(&payload)
         .map_err(|e| Error::new(ErrorKind::InvalidData, format!("bincode decode: {e}")))
 }

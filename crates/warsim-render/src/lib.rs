@@ -7,6 +7,9 @@ pub mod renderer;
 pub mod screenshot;
 pub mod textures;
 pub mod unit_mesh;
+mod unit_mesh_britain;
+mod unit_mesh_china;
+mod unit_mesh_france;
 
 pub use camera::{Frustum, RtsCamera};
 pub use lighting::{LightingParams, LightingPreset};

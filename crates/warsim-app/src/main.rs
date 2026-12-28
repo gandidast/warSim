@@ -14,11 +14,10 @@ use std::sync::Arc;
 use std::time::Instant;
 use ui::{CameraBookmark, SandboxToolMode, SandboxUiState, UiState, build_hud};
 use warsim_core::{
-    AiDifficulty, BattleOutcome, BattleScale, Biome, BuildingGrid, Era, FormationKind, MapData,
-    MapSizePreset, MapType, MatchRules, MissionMode, NationConfig, NationId, OrderMoveMode,
-    PlayerCommand, PlayerId, PlayerSlotConfig, SimWorld, TeamRoster, TechUpgradeId, UnitId,
-    WeatherKind, WeatherPreference, builtin_presets_for, check_los, compute_los_field,
-    load_nation_from_file,
+    AiDifficulty, BattleOutcome, BattleScale, Biome, BuildingGrid, Era, FormationKind, MAX_PLAYERS,
+    MapData, MapSizePreset, MapType, MatchRules, MissionMode, NationCatalog, NationId,
+    OrderMoveMode, PlayerCommand, PlayerId, PlayerSlotConfig, SimWorld, TeamRoster, TechUpgradeId,
+    UnitId, WeatherKind, WeatherPreference, builtin_presets_for, check_los, compute_los_field,
 };
 use warsim_net::{
     ClientEvent, ClientToHost, DEFAULT_GAME_PORT, DiscoveredLobby, HostEvent, LanBrowser,
@@ -203,19 +202,16 @@ fn parse_cli() -> CliArgs {
     args
 }
 
-fn load_nations() -> (NationConfig, NationConfig) {
-    let deu = load_nation_from_file("data/nations/germany.ron")
-        .expect("data/nations/germany.ron must exist and parse");
-    let rus = load_nation_from_file("data/nations/russia.ron")
-        .expect("data/nations/russia.ron must exist and parse");
-    log::info!(
-        "Loaded nations: {} ({} units), {} ({} units)",
-        deu.display_name,
-        deu.units.len(),
-        rus.display_name,
-        rus.units.len()
-    );
-    (deu, rus)
+fn load_nations() -> NationCatalog {
+    let nations = NationCatalog::load_from_dir("data/nations")
+        .expect("data/nations/*.ron must exist and parse");
+    let summary: Vec<String> = nations
+        .all()
+        .iter()
+        .map(|c| format!("{} ({} units)", c.short_code, c.units.len()))
+        .collect();
+    log::info!("Loaded nations: {}", summary.join(", "));
+    nations
 }
 
 fn make_camera_for_bookmark(map: &MapData, bm: CameraBookmark) -> RtsCamera {
@@ -292,7 +288,9 @@ fn run_headless_screenshot(cli: &CliArgs) -> Result<(), String> {
 
     let mut auto_cam: Option<RtsCamera> = None;
     if let Some(mode) = cli.battle_mode.as_deref() {
-        let (deu_cfg, rus_cfg) = load_nations();
+        let nations = load_nations();
+        let deu_cfg = nations.get(NationId::Germany).clone();
+        let rus_cfg = nations.get(NationId::Russia).clone();
         let mut sim = match mode {
             "showcase-deu" => SimWorld::new_unit_showcase(&map, NationId::Germany, deu_cfg, rus_cfg),
             "showcase-rus" => SimWorld::new_unit_showcase(&map, NationId::Russia, deu_cfg, rus_cfg),
@@ -575,14 +573,14 @@ struct App {
     mp_ui: MpUiState,
     net_snapshot_accum: f32,
     net_ping_accum: f32,
+    net_last_snapshot_age: f32,
     net_dc_accum: f32,
     net_dc_fire_pending: (bool, bool),
     map: MapData,
     building_grid: BuildingGrid,
     camera: RtsCamera,
     ui_state: UiState,
-    deu_cfg: NationConfig,
-    rus_cfg: NationConfig,
+    nations: NationCatalog,
     sim: Option<SimWorld>,
     sim_accum: f32,
     sim_speed: f32,
@@ -599,6 +597,7 @@ struct App {
     active_formation: FormationKind,
     hq_open: bool,
     team_builder_open: bool,
+    sp_battle_config_open: bool,
     custom_presets: Vec<warsim_core::TeamPreset>,
     last_badge_hits: Vec<ScreenBadgeHit>,
     last_left_click: Option<(Instant, UnitId)>,
@@ -632,18 +631,20 @@ impl App {
         let map = generate_central_europe(&map_cfg);
         let building_grid = BuildingGrid::build(&map);
         let camera = make_camera_for_bookmark(&map, CameraBookmark::Overview);
-        let (deu_cfg, rus_cfg) = load_nations();
+        let nations = load_nations();
         let los_origin = map.town_center;
 
         let custom_presets = warsim_core::load_custom_presets(warsim_core::CUSTOM_PRESETS_PATH);
         let init_scale = BattleScale::Medium;
         let init_mode = MissionMode::Conquest;
-        let init_preset = warsim_core::builtin_presets_for(&deu_cfg, init_scale, init_mode)
-            .into_iter()
-            .next()
-            .expect("builtin preset");
+        let init_preset =
+            warsim_core::builtin_presets_for(nations.get(NationId::Germany), init_scale, init_mode)
+                .into_iter()
+                .next()
+                .expect("builtin preset");
         let setup = SkirmishSetup {
             player_nation: NationId::Germany,
+            enemy_nation: NationId::Russia,
             era: Era::ClassicModern,
             scale: init_scale,
             seed: cli.seed,
@@ -661,6 +662,19 @@ impl App {
             roster: init_preset.roster,
             roster_name: init_preset.name,
             roster_customized: false,
+            sp_slots: SkirmishSetup::default_sp_slots(
+                NationId::Germany,
+                NationId::Russia,
+                warsim_core::AiDifficulty::Medium,
+            ),
+            sp_rules_customized: false,
+            enable_bp_economy: init_mode.uses_live_economy(),
+            starting_cp: 250.0,
+            cp_income_mult: 1.0,
+            fog_of_war: true,
+            vp_limit: 1000.0,
+            match_duration_min: 20,
+            tech_unlocked_start: 0,
         };
 
         Self {
@@ -673,6 +687,7 @@ impl App {
             mp_ui: MpUiState::default(),
             net_snapshot_accum: 0.0,
             net_ping_accum: 0.0,
+            net_last_snapshot_age: 0.0,
             net_dc_accum: 0.0,
             net_dc_fire_pending: (false, false),
             map,
@@ -698,8 +713,7 @@ impl App {
                 status_toast: None,
                 sandbox: SandboxUiState::default(),
             },
-            deu_cfg,
-            rus_cfg,
+            nations,
             sim: None,
             sim_accum: 0.0,
             sim_speed: 1.0,
@@ -716,6 +730,7 @@ impl App {
             active_formation: FormationKind::Line,
             hq_open: false,
             team_builder_open: false,
+            sp_battle_config_open: false,
             custom_presets,
             last_badge_hits: Vec::new(),
             last_left_click: None,
@@ -869,23 +884,100 @@ impl App {
         self.map = generate_central_europe(&self.ui_state.map_cfg);
         self.building_grid = BuildingGrid::build(&self.map);
 
-        let mut sim = SimWorld::new_battle_with_roster(
-            &self.map,
-            setup.player_nation,
-            self.deu_cfg.clone(),
-            self.rus_cfg.clone(),
-            setup.scale,
-            setup.mission_mode,
-            setup.seed,
-            Some(&setup.roster),
-        );
-        sim.set_weather_preference(setup.weather_pref);
-        sim.set_ai_difficulty(setup.ai_difficulty);
-        let fc = sim.center_of_faction(setup.player_nation);
-        let yaw_to_town = (self.map.town_center[0] - fc[0]).atan2(self.map.town_center[1] - fc[1]);
-        let mut cam = RtsCamera::new([fc[0], 0.0, fc[1]], 340.0, yaw_to_town, 0.44);
-        cam.snap(&self.map);
-        self.camera = cam;
+        let mut setup = setup;
+        setup.ensure_sp_slots();
+        setup.sp_slots[0].nation = setup.player_nation;
+        setup.sp_slots[0].roster = setup.roster.clone();
+        setup.sp_slots[0].roster_name = setup.roster_name.clone();
+        setup.sp_slots[0].active = true;
+        setup.sp_slots[0].is_ai = false;
+
+        let sim = if setup.uses_multi_slot_engine() {
+            for slot in setup.sp_slots.iter_mut().skip(1) {
+                if !slot.active {
+                    continue;
+                }
+                let cfg = self.nations.get(slot.nation);
+                let presets = builtin_presets_for(cfg, setup.scale, setup.mission_mode);
+                let picked = if slot.roster_name == "Zufällig" || slot.roster_name.is_empty() {
+                    let h = setup
+                        .seed
+                        .wrapping_mul(6364136223846793005)
+                        .wrapping_add((slot.id.0 as u64 + 1) * 1442695040888963407);
+                    presets
+                        .get((h as usize) % presets.len().max(1))
+                        .or_else(|| presets.first())
+                } else {
+                    presets
+                        .iter()
+                        .find(|p| p.name == slot.roster_name)
+                        .or_else(|| presets.first())
+                };
+                if let Some(pr) = picked {
+                    slot.roster = pr.roster.clone();
+                    slot.roster_name = pr.name.clone();
+                }
+            }
+            let lighting_preset_idx = match setup.preset {
+                LightingPreset::Daylight => 0,
+                LightingPreset::GoldenHour => 1,
+                LightingPreset::Overcast => 2,
+                LightingPreset::Dawn => 3,
+            };
+            let rules = MatchRules {
+                mission_mode: setup.mission_mode,
+                biome: setup.biome,
+                map_type: setup.map_type,
+                map_size: setup.map_size,
+                scale: setup.scale,
+                seed: setup.seed,
+                weather_pref: setup.weather_pref,
+                lighting_preset_idx,
+                fog_of_war: setup.fog_of_war,
+                enable_bp_economy: setup.enable_bp_economy,
+                starting_cp: setup.starting_cp,
+                cp_income_mult: setup.cp_income_mult,
+                vp_limit: setup.vp_limit,
+                match_duration_min: setup.match_duration_min,
+                allow_custom_rosters: true,
+                tech_unlocked_start: setup.tech_unlocked_start,
+            };
+            let sim = SimWorld::new_multiplayer_battle_full(
+                &self.map,
+                PlayerId(0),
+                self.nations.clone(),
+                rules,
+                &setup.sp_slots,
+            );
+            let fc = sim
+                .player_state(PlayerId(0))
+                .map(|p| p.homebase.center)
+                .unwrap_or(self.map.town_center);
+            let yaw_to_town = (self.map.town_center[0] - fc[0]).atan2(self.map.town_center[1] - fc[1]);
+            let mut cam = RtsCamera::new([fc[0], 0.0, fc[1]], 380.0, yaw_to_town, 0.46);
+            cam.snap(&self.map);
+            self.camera = cam;
+            sim
+        } else {
+            let mut sim = SimWorld::new_battle_full(
+                &self.map,
+                setup.player_nation,
+                setup.enemy_nation,
+                self.nations.clone(),
+                setup.scale,
+                setup.mission_mode,
+                setup.seed,
+                Some(&setup.roster),
+            );
+            sim.set_weather_preference(setup.weather_pref);
+            sim.set_ai_difficulty(setup.ai_difficulty);
+            let fc = sim.center_of_faction(setup.player_nation);
+            let yaw_to_town = (self.map.town_center[0] - fc[0]).atan2(self.map.town_center[1] - fc[1]);
+            let mut cam = RtsCamera::new([fc[0], 0.0, fc[1]], 340.0, yaw_to_town, 0.44);
+            cam.snap(&self.map);
+            self.camera = cam;
+            sim
+        };
         self.sim = Some(sim);
         self.last_los_origin = [-9999.0, -9999.0];
 
@@ -933,10 +1025,7 @@ impl App {
     }
 
     fn default_preset_for(&self, nation: NationId, scale: BattleScale, mode: MissionMode) -> (TeamRoster, String) {
-        let cfg = match nation {
-            NationId::Germany => &self.deu_cfg,
-            NationId::Russia => &self.rus_cfg,
-        };
+        let cfg = self.nations.get(nation);
         if let Some(p) = builtin_presets_for(cfg, scale, mode).into_iter().next() {
             (p.roster, p.name)
         } else {
@@ -958,6 +1047,7 @@ impl App {
         self.sim_speed = 1.0;
         self.prev_nonzero_speed = 1.0;
         self.net_snapshot_accum = 0.0;
+        self.net_last_snapshot_age = 0.0;
 
         let map_cfg = MapGenConfig {
             seed: rules.seed,
@@ -976,11 +1066,10 @@ impl App {
             _ => LightingPreset::Dawn,
         };
 
-        let sim = SimWorld::new_multiplayer_battle(
+        let sim = SimWorld::new_multiplayer_battle_full(
             &self.map,
             local_slot,
-            self.deu_cfg.clone(),
-            self.rus_cfg.clone(),
+            self.nations.clone(),
             rules,
             &slots,
         );
@@ -1027,6 +1116,7 @@ impl App {
                 self.net_session = NetSession::None;
                 self.lan_browser = None;
                 self.mp_ui.lobby_team_builder_open = false;
+                self.mp_ui.connecting_to = None;
                 self.mp_ui.error_banner = None;
                 self.mode = AppMode::MainMenu;
             }
@@ -1094,24 +1184,17 @@ impl App {
                         } else {
                             player_name
                         };
-                        match LanClient::connect(sock_addr, pname) {
-                            Ok(client) => {
-                                self.net_session = NetSession::Client {
-                                    client,
-                                    local_slot: PlayerId(1),
-                                    lobby: None,
-                                };
-                                self.lan_browser = None;
-                                self.mp_ui.error_banner = None;
-                                self.mp_ui.lobby_team_builder_open = false;
-                                self.ui_state.status_toast =
-                                    Some((format!("Verbinde mit {sock_addr}…"), 2.5));
-                            }
-                            Err(e) => {
-                                self.mp_ui.error_banner =
-                                    Some(format!("Verbindung fehlgeschlagen ({sock_addr}): {e}"));
-                            }
-                        }
+                        let client = LanClient::connect_async(sock_addr, pname);
+                        self.net_session = NetSession::Client {
+                            client,
+                            local_slot: PlayerId(1),
+                            lobby: None,
+                        };
+                        self.mp_ui.connecting_to = Some(sock_addr.to_string());
+                        self.mp_ui.error_banner = None;
+                        self.mp_ui.lobby_team_builder_open = false;
+                        self.ui_state.status_toast =
+                            Some((format!("Verbinde mit {sock_addr}…"), 2.5));
                     }
                     Err(_) => {
                         self.mp_ui.error_banner =
@@ -1119,9 +1202,14 @@ impl App {
                     }
                 }
             }
+            MpAction::CancelConnect => {
+                self.net_session = NetSession::None;
+                self.mp_ui.connecting_to = None;
+            }
             MpAction::LeaveLobby => {
                 self.net_session = NetSession::None;
                 self.mp_ui.lobby_team_builder_open = false;
+                self.mp_ui.connecting_to = None;
                 self.lan_browser = LanBrowser::start().ok();
                 self.mode = AppMode::MultiplayerBrowser;
             }
@@ -1152,12 +1240,15 @@ impl App {
                 NetSession::None => {}
             },
             MpAction::ApplyQuickSetup(kind) => {
-                let (target_count, teams): (usize, [u8; 4]) = match kind {
-                    QuickMpSetup::Vs1v1 => (2, [0, 1, 2, 3]),
-                    QuickMpSetup::Ffa3 => (3, [0, 1, 2, 3]),
-                    QuickMpSetup::Team2v1 => (3, [0, 0, 1, 3]),
-                    QuickMpSetup::Team2v2 => (4, [0, 1, 0, 1]),
-                    QuickMpSetup::Ffa4 => (4, [0, 1, 2, 3]),
+                let (target_count, teams): (usize, [u8; MAX_PLAYERS]) = match kind {
+                    QuickMpSetup::Vs1v1 => (2, [0, 1, 2, 3, 4, 5]),
+                    QuickMpSetup::Ffa3 => (3, [0, 1, 2, 3, 4, 5]),
+                    QuickMpSetup::Team2v1 => (3, [0, 0, 1, 3, 4, 5]),
+                    QuickMpSetup::Team3v1 => (4, [0, 0, 0, 1, 4, 5]),
+                    QuickMpSetup::Team2v2 => (4, [0, 1, 0, 1, 4, 5]),
+                    QuickMpSetup::Team3v3 => (6, [0, 1, 0, 1, 0, 1]),
+                    QuickMpSetup::Ffa4 => (4, [0, 1, 2, 3, 4, 5]),
+                    QuickMpSetup::Ffa6 => (6, [0, 1, 2, 3, 4, 5]),
                 };
                 if let NetSession::Host(host) = &self.net_session {
                     let st = host.lobby_state();
@@ -1170,11 +1261,7 @@ impl App {
                             updates.push((slot.id, true, false, slot.nation, teams[i], slot.ai_difficulty));
                         } else if !slot.active || slot.is_ai {
                             if i < target_count {
-                                let nat = if i % 2 == 0 {
-                                    NationId::Germany
-                                } else {
-                                    NationId::Russia
-                                };
+                                let nat = NationId::all()[i % NationId::COUNT];
                                 updates.push((slot.id, true, true, nat, teams[i], slot.ai_difficulty));
                             } else {
                                 updates.push((slot.id, false, true, slot.nation, teams[i], slot.ai_difficulty));
@@ -1295,6 +1382,7 @@ impl App {
             }
         }
 
+        let mut latest_snap = None;
         for ev in client_events {
             match ev {
                 ClientEvent::Connected {
@@ -1310,11 +1398,15 @@ impl App {
                         *local_slot = assigned_slot;
                         *lslot = Some(lobby);
                     }
+                    self.lan_browser = None;
+                    self.mp_ui.connecting_to = None;
                     self.mode = AppMode::MultiplayerLobby;
                     self.mp_ui.error_banner = None;
                 }
                 ClientEvent::Rejected(reason) => {
+                    latest_snap = None;
                     self.net_session = NetSession::None;
+                    self.mp_ui.connecting_to = None;
                     self.lan_browser = LanBrowser::start().ok();
                     self.mp_ui.error_banner = Some(format!("Abgelehnt: {reason}"));
                     self.mode = AppMode::MultiplayerBrowser;
@@ -1340,6 +1432,7 @@ impl App {
                     slots,
                     local_slot,
                 } => {
+                    latest_snap = None;
                     if let NetSession::Client {
                         local_slot: ls, ..
                     } = &mut self.net_session
@@ -1349,18 +1442,11 @@ impl App {
                     self.start_mp_match(rules, slots, local_slot);
                 }
                 ClientEvent::SnapshotReceived(snap) => {
-                    self.sim_speed = snap.sim_speed;
-                    if let Some(sim) = self.sim.as_mut() {
-                        sim.apply_net_snapshot(snap, &self.map);
-                        if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
-                            self.mode = AppMode::AfterAction;
-                        }
-                        self.selected_units
-                            .retain(|id| sim.find_unit(*id).is_some_and(|u| u.alive));
-                        self.sim_dirty = true;
-                    }
+                    // Coalesce queued snapshots so the client always jumps straight to the newest state.
+                    latest_snap = Some(snap);
                 }
                 ClientEvent::MatchEnded(reason) => {
+                    latest_snap = None;
                     self.sim = None;
                     self.selected_units.clear();
                     self.command_mode = CommandMode::None;
@@ -1373,7 +1459,9 @@ impl App {
                     self.mode = AppMode::MultiplayerLobby;
                 }
                 ClientEvent::Disconnected(reason) => {
+                    latest_snap = None;
                     self.net_session = NetSession::None;
+                    self.mp_ui.connecting_to = None;
                     self.sim = None;
                     self.selected_units.clear();
                     self.command_mode = CommandMode::None;
@@ -1388,6 +1476,19 @@ impl App {
                 }
             }
         }
+        if let Some(snap) = latest_snap {
+            self.sim_speed = snap.sim_speed;
+            self.net_last_snapshot_age = 0.0;
+            if let Some(sim) = self.sim.as_mut() {
+                sim.apply_net_snapshot(snap, &self.map);
+                if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
+                    self.mode = AppMode::AfterAction;
+                }
+                self.selected_units
+                    .retain(|id| sim.find_unit(*id).is_some_and(|u| u.alive));
+                self.sim_dirty = true;
+            }
+        }
     }
 
     fn apply_ui_action(&mut self, action: UiAction, event_loop: Option<&ActiveEventLoop>) {
@@ -1395,6 +1496,7 @@ impl App {
             UiAction::StartBattle(setup) => self.start_battle(setup),
             UiAction::OpenMultiplayer => {
                 self.net_session = NetSession::None;
+                self.mp_ui.connecting_to = None;
                 self.mp_ui.error_banner = None;
                 self.discovered_lobbies.clear();
                 self.lan_browser = LanBrowser::start().ok();
@@ -1424,11 +1526,11 @@ impl App {
                 self.prev_nonzero_speed = 1.0;
                 self.ui_state.sandbox.fps_cap = self.fps_cap;
                 self.ui_state.sandbox.shadow_quality = self.shadow_quality;
-                let sim = SimWorld::new_sandbox(
+                let sim = SimWorld::new_sandbox_full(
                     &self.map,
-                    NationId::Germany,
-                    self.deu_cfg.clone(),
-                    self.rus_cfg.clone(),
+                    self.setup.player_nation,
+                    self.setup.enemy_nation,
+                    self.nations.clone(),
                     self.ui_state.map_cfg.seed,
                 );
                 if let Some(gpu) = self.gpu.as_mut() {
@@ -1460,9 +1562,17 @@ impl App {
             }
             UiAction::OpenTeamBuilder => {
                 self.team_builder_open = true;
+                self.sp_battle_config_open = false;
             }
             UiAction::CloseTeamBuilder => {
                 self.team_builder_open = false;
+            }
+            UiAction::OpenSpBattleConfig => {
+                self.sp_battle_config_open = true;
+                self.team_builder_open = false;
+            }
+            UiAction::CloseSpBattleConfig => {
+                self.sp_battle_config_open = false;
             }
             UiAction::SaveTeamPreset(name) => {
                 let clean = name.trim().to_string();
@@ -1503,6 +1613,7 @@ impl App {
             }
             UiAction::ReturnToMainMenu => {
                 self.net_session = NetSession::None;
+                self.mp_ui.connecting_to = None;
                 self.lan_browser = None;
                 self.mode = AppMode::MainMenu;
                 self.sim = None;
@@ -1522,6 +1633,8 @@ impl App {
                 }
             }
             UiAction::RestartBattle => {
+                self.net_session = NetSession::None;
+                self.mp_ui.connecting_to = None;
                 let s = self.setup.clone();
                 self.start_battle(s);
             }
@@ -2495,17 +2608,22 @@ impl App {
 
         self.camera.update(dt, &self.map);
 
-        // Fixed-timestep tactical simulation stepping in InBattle & MapSandbox.
+        // Fixed-timestep tactical simulation stepping in InBattle, MapSandbox, and live MP host Paused menu.
         let mut stepped_sim = false;
         let is_client = self.is_mp_client();
         let is_host = self.is_mp_host();
-        if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox)
+        let mp_live_mode = matches!(self.mode, AppMode::InBattle | AppMode::Paused);
+        if (matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox)
+            || ((is_host || is_client) && mp_live_mode))
             && let Some(sim) = self.sim.as_mut()
         {
             if is_client {
-                sim.extrapolate_client_visuals(dt, &self.map);
-                if !sim.units.is_empty() || !sim.projectiles.is_empty() {
-                    stepped_sim = true;
+                self.net_last_snapshot_age += dt;
+                if self.net_last_snapshot_age < 0.35 {
+                    sim.extrapolate_client_visuals(dt, &self.map);
+                    if !sim.units.is_empty() || !sim.projectiles.is_empty() {
+                        stepped_sim = true;
+                    }
                 }
             } else if self.sim_speed > 0.01 {
                 self.sim_accum += dt * self.sim_speed;
@@ -2528,7 +2646,7 @@ impl App {
                 self.selected_units
                     .retain(|id| sim.find_unit(*id).map_or(false, |u| u.alive));
             }
-            if is_host && self.mode == AppMode::InBattle {
+            if is_host && mp_live_mode {
                 self.net_snapshot_accum += dt;
                 if self.net_snapshot_accum >= (1.0 / 15.0) {
                     self.net_snapshot_accum = 0.0;
@@ -2548,10 +2666,19 @@ impl App {
                 "LAN HOST".to_string(),
                 egui::Color32::from_rgb(245, 214, 122),
             )),
-            NetSession::Client { client, .. } => Some((
-                format!("LAN {} ms", client.ping_ms()),
-                egui::Color32::from_rgb(125, 211, 252),
-            )),
+            NetSession::Client { client, .. } => {
+                if self.mode == AppMode::InBattle && self.net_last_snapshot_age > 2.5 {
+                    Some((
+                        format!("LAN VERZÖGERT ({:.0}s)", self.net_last_snapshot_age),
+                        egui::Color32::from_rgb(248, 113, 113),
+                    ))
+                } else {
+                    Some((
+                        format!("LAN {} ms", client.ping_ms()),
+                        egui::Color32::from_rgb(125, 211, 252),
+                    ))
+                }
+            }
             NetSession::None => None,
         };
         let Some(gpu) = self.gpu.as_mut() else {
@@ -2702,19 +2829,16 @@ impl App {
                     menu_actions = build_main_menu(
                         ctx,
                         &mut self.setup,
-                        &self.deu_cfg,
-                        &self.rus_cfg,
+                        &self.nations,
                         &self.custom_presets,
                         self.team_builder_open,
+                        self.sp_battle_config_open,
                     );
                     if self.setup.player_nation != prev_nat
                         || ((self.setup.scale != prev_scale || self.setup.mission_mode != prev_mode)
                             && !self.setup.roster_customized)
                     {
-                        let cfg = match self.setup.player_nation {
-                            NationId::Germany => &self.deu_cfg,
-                            NationId::Russia => &self.rus_cfg,
-                        };
+                        let cfg = self.nations.get(self.setup.player_nation);
                         if let Some(p) = warsim_core::builtin_presets_for(
                             cfg,
                             self.setup.scale,
@@ -2744,8 +2868,7 @@ impl App {
                             true,
                             Some(host.local_port()),
                             None,
-                            &self.deu_cfg,
-                            &self.rus_cfg,
+                            &self.nations,
                             &self.custom_presets,
                         );
                     }
@@ -2762,8 +2885,7 @@ impl App {
                             false,
                             None,
                             Some(client.ping_ms()),
-                            &self.deu_cfg,
-                            &self.rus_cfg,
+                            &self.nations,
                             &self.custom_presets,
                         );
                     }
@@ -2774,10 +2896,7 @@ impl App {
                         && let Some(sim) = &self.sim
                         && let Some(u) = sim.find_unit(dc.unit_id)
                     {
-                        let cfg = match u.nation {
-                            NationId::Germany => &self.deu_cfg,
-                            NationId::Russia => &self.rus_cfg,
-                        };
+                        let cfg = self.nations.get(u.nation);
                         menu_actions = build_direct_control_hud(ctx, u, cfg, dc.zoomed, self.ui_state.fps);
                     } else {
                         let sim_view_opt = self.sim.as_ref().map(|s| s.hud_view());
@@ -2785,8 +2904,7 @@ impl App {
                             let (ov_acts, hits) = draw_sandbox_overlays(
                                 ctx,
                                 sv,
-                                &self.deu_cfg,
-                                &self.rus_cfg,
+                                &self.nations,
                                 &self.selected_units,
                                 self.command_mode.clone(),
                                 view_proj,
@@ -2815,8 +2933,7 @@ impl App {
                             gpu.renderer.tree_count,
                             gpu.renderer.building_count,
                             gpu.renderer.bridge_count,
-                            &self.deu_cfg,
-                            &self.rus_cfg,
+                            &self.nations,
                             sim_view_opt.as_ref(),
                             rus_tech_opt,
                             ai_d,
@@ -2831,18 +2948,14 @@ impl App {
                         && let Some(sim) = &self.sim
                         && let Some(u) = sim.find_unit(dc.unit_id)
                     {
-                        let cfg = match u.nation {
-                            NationId::Germany => &self.deu_cfg,
-                            NationId::Russia => &self.rus_cfg,
-                        };
+                        let cfg = self.nations.get(u.nation);
                         menu_actions = build_direct_control_hud(ctx, u, cfg, dc.zoomed, self.ui_state.fps);
                     } else if let Some(sim) = &self.sim {
                         let hud_view = sim.hud_view();
                         let (acts, hits) = build_battle_hud(
                             ctx,
                             &hud_view,
-                            &self.deu_cfg,
-                            &self.rus_cfg,
+                            &self.nations,
                             &self.selected_units,
                             self.command_mode.clone(),
                             self.sim_speed,
@@ -2874,8 +2987,7 @@ impl App {
                         let (acts, _) = build_battle_hud(
                             ctx,
                             &hud_view,
-                            &self.deu_cfg,
-                            &self.rus_cfg,
+                            &self.nations,
                             &self.selected_units,
                             self.command_mode.clone(),
                             0.0,
@@ -2898,12 +3010,12 @@ impl App {
                     menu_actions = if self.hq_open {
                         hud_acts
                     } else {
-                        let is_mp = self.sim.as_ref().is_some_and(|s| s.is_multiplayer);
+                        let is_lan = !matches!(self.net_session, NetSession::None);
                         let mut p = build_pause_menu_ex(
                             ctx,
                             self.fps_cap,
                             self.shadow_quality,
-                            is_mp,
+                            is_lan,
                             is_mp_host_now,
                         );
                         p.extend(hud_acts);
@@ -2913,8 +3025,9 @@ impl App {
                 AppMode::AfterAction => {
                     if let Some(sim) = &self.sim {
                         let hud_view = sim.hud_view();
+                        let is_lan = !matches!(self.net_session, NetSession::None);
                         menu_actions =
-                            build_after_action(ctx, &hud_view, &self.deu_cfg, &self.rus_cfg);
+                            build_after_action(ctx, &hud_view, &self.nations, is_lan);
                     }
                 }
             }
@@ -2943,11 +3056,11 @@ impl App {
             force_los_recompute = self.ui_state.los_enabled;
             if self.mode == AppMode::MapSandbox {
                 self.selected_units.clear();
-                self.sim = Some(SimWorld::new_sandbox(
+                self.sim = Some(SimWorld::new_sandbox_full(
                     &self.map,
-                    NationId::Germany,
-                    self.deu_cfg.clone(),
-                    self.rus_cfg.clone(),
+                    self.setup.player_nation,
+                    self.setup.enemy_nation,
+                    self.nations.clone(),
                     self.ui_state.map_cfg.seed,
                 ));
                 self.sim_dirty = true;
@@ -3242,6 +3355,40 @@ impl App {
             }
         }
     }
+
+    fn tick_minimized_lan(&mut self) {
+        let now = Instant::now();
+        let dt = (now - self.last_frame).as_secs_f32().clamp(0.0005, 0.1);
+        self.last_frame = now;
+        self.poll_network(dt);
+        if self.is_mp_host()
+            && matches!(self.mode, AppMode::InBattle | AppMode::Paused)
+            && let Some(sim) = self.sim.as_mut()
+        {
+            if self.sim_speed > 0.01 {
+                self.sim_accum += dt * self.sim_speed;
+                let mut substeps = 0u32;
+                while self.sim_accum >= FIXED_SIM_DT && substeps < 6 {
+                    sim.step(FIXED_SIM_DT, &self.map, &self.building_grid);
+                    self.sim_accum -= FIXED_SIM_DT;
+                    substeps += 1;
+                }
+                if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
+                    self.mode = AppMode::AfterAction;
+                }
+                self.selected_units
+                    .retain(|id| sim.find_unit(*id).is_some_and(|u| u.alive));
+                self.sim_dirty = true;
+            }
+            self.net_snapshot_accum += dt;
+            if self.net_snapshot_accum >= (1.0 / 15.0) || self.mode == AppMode::AfterAction {
+                self.net_snapshot_accum = 0.0;
+                if let NetSession::Host(host) = &self.net_session {
+                    host.broadcast_snapshot(&sim.capture_net_snapshot(self.sim_speed));
+                }
+            }
+        }
+    }
 }
 
 impl ApplicationHandler for App {
@@ -3518,7 +3665,15 @@ impl ApplicationHandler for App {
                                     KeyCode::KeyM if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) && self.direct_control.is_none() && !self.selected_units.is_empty() => {
                                         if let Some(sim) = &self.sim
                                             && self.selected_units.iter().any(|id| {
-                                                sim.find_unit(*id).is_some_and(|u| u.alive && (sim.sandbox_mode || u.nation == sim.player_nation) && u.mine_kits > 0)
+                                                sim.find_unit(*id).is_some_and(|u| {
+                                                    let own_ok = sim.sandbox_mode
+                                                        || if sim.is_multiplayer {
+                                                            u.owner == sim.local_player_id
+                                                        } else {
+                                                            u.nation == sim.player_nation
+                                                        };
+                                                    u.alive && own_ok && u.mine_kits > 0
+                                                })
                                             })
                                         {
                                             self.command_mode = CommandMode::LayMinefield;
@@ -3527,21 +3682,42 @@ impl ApplicationHandler for App {
                                     KeyCode::KeyP if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) && self.direct_control.is_none() && !self.selected_units.is_empty() => {
                                         if let Some(sim) = &self.sim
                                             && self.selected_units.iter().any(|id| {
-                                                sim.find_unit(*id).is_some_and(|u| u.alive && (sim.sandbox_mode || u.nation == sim.player_nation) && u.archetype.role.is_bridge_layer() && u.bridge_kits > 0)
+                                                sim.find_unit(*id).is_some_and(|u| {
+                                                    let own_ok = sim.sandbox_mode
+                                                        || if sim.is_multiplayer {
+                                                            u.owner == sim.local_player_id
+                                                        } else {
+                                                            u.nation == sim.player_nation
+                                                        };
+                                                    u.alive
+                                                        && own_ok
+                                                        && u.archetype.role.is_bridge_layer()
+                                                        && u.bridge_kits > 0
+                                                })
                                             })
                                         {
                                             self.command_mode = CommandMode::DeployBridge;
                                         }
                                     }
                                     KeyCode::KeyN if self.mode == AppMode::InBattle && self.direct_control.is_none() => {
-                                        if let Some(sim) = &self.sim
-                                            && sim.tech_for(sim.player_nation).has_recon_drone()
-                                            && !sim.drones.iter().any(|d| d.nation == sim.player_nation)
-                                            && sim.drone_cooldown_for(sim.player_nation) <= 0.0
-                                            && (!sim.mission_mode.uses_live_economy()
-                                                || sim.cp_for(sim.player_nation) >= 110.0)
-                                        {
-                                            self.command_mode = CommandMode::ReconDrone;
+                                        if let Some(sim) = &self.sim {
+                                            let can_drone = if sim.is_multiplayer {
+                                                sim.player_state(sim.local_player_id).is_some_and(|ps| {
+                                                    ps.tech.has_recon_drone()
+                                                        && !sim.drones.iter().any(|d| d.owner == sim.local_player_id)
+                                                        && ps.drone_cooldown <= 0.0
+                                                        && (!sim.uses_live_economy || ps.cp >= 110.0)
+                                                })
+                                            } else {
+                                                sim.tech_for(sim.player_nation).has_recon_drone()
+                                                    && !sim.drones.iter().any(|d| d.nation == sim.player_nation)
+                                                    && sim.drone_cooldown_for(sim.player_nation) <= 0.0
+                                                    && (!sim.mission_mode.uses_live_economy()
+                                                        || sim.cp_for(sim.player_nation) >= 110.0)
+                                            };
+                                            if can_drone {
+                                                self.command_mode = CommandMode::ReconDrone;
+                                            }
                                         }
                                     }
                                     KeyCode::KeyF if matches!(self.mode, AppMode::InBattle | AppMode::MapSandbox) && self.direct_control.is_none() && !self.selected_units.is_empty() => {
@@ -3644,12 +3820,24 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         if self.window_minimized {
-            event_loop.set_control_flow(ControlFlow::Wait);
+            if !matches!(self.net_session, NetSession::None) {
+                let now = Instant::now();
+                if now >= self.next_frame_at {
+                    self.tick_minimized_lan();
+                    self.next_frame_at = now + std::time::Duration::from_millis(50);
+                }
+                event_loop.set_control_flow(ControlFlow::WaitUntil(self.next_frame_at));
+            } else {
+                event_loop.set_control_flow(ControlFlow::Wait);
+            }
             return;
         }
-        let target_ms = if self.window_minimized {
-            66.667
-        } else if !matches!(self.net_session, NetSession::None) && self.mode == AppMode::InBattle {
+        let target_ms = if !matches!(self.net_session, NetSession::None)
+            && matches!(
+                self.mode,
+                AppMode::InBattle | AppMode::Paused | AppMode::MultiplayerLobby
+            )
+        {
             if !self.window_focused {
                 33.333 // Keep LAN host/client responsive at 30 FPS even when unfocused
             } else {

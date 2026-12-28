@@ -26,7 +26,7 @@ use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
 use std::collections::HashMap;
 use warsim_core::{
-    Biome, Bridge, BuildingKind, ExplosionKind, LosField, MapData, NationId, PlayerId,
+    Biome, Bridge, BuildingKind, ExplosionKind, LosField, MapData, PlayerId,
     ProjectileKind, PropKind, SimWorld, TerrainKind, TreeKind, UnitId, is_on_any_bridge_deck,
     sample_walkable_normal, sample_walkable_normal_with_temp, sample_walkable_y,
     sample_walkable_y_with_temp,
@@ -2237,10 +2237,7 @@ impl WorldRenderer {
             }
 
             let kind = UnitMeshKind::from_silhouette_id(&unit.archetype.silhouette_id);
-            let badge = match unit.nation {
-                NationId::Germany => &sim.deu_cfg.badge,
-                NationId::Russia => &sim.rus_cfg.badge,
-            };
+            let badge = &sim.nation_cfg(unit.nation).badge;
             let selected = selected_units.contains(&unit.id) && unit.alive;
             let sel_rim = if selected {
                 1.0
@@ -2525,8 +2522,10 @@ impl WorldRenderer {
                     [ac[0], ac[1], ac[2], 0.68]
                 } else {
                     match zone.owner {
-                        Some(NationId::Germany) => [0.95, 0.78, 0.16, 0.68],
-                        Some(NationId::Russia) => [0.90, 0.22, 0.20, 0.68],
+                        Some(nid) => {
+                            let c = sim.nation_cfg(nid).badge.accent_color;
+                            [c[0], c[1], c[2], 0.68]
+                        }
                         None => [0.88, 0.91, 0.95, 0.58],
                     }
                 };
@@ -2804,10 +2803,7 @@ impl WorldRenderer {
             let mid = (s + e) * 0.5;
             let yaw = diff.x.atan2(diff.y);
             let hp_frac = (tb.hp / tb.max_hp.max(1.0)).clamp(0.0, 1.0);
-            let base_col = match tb.nation {
-                NationId::Germany => [0.36, 0.42, 0.30],
-                NationId::Russia => [0.32, 0.38, 0.28],
-            };
+            let base_col = sim.nation_cfg(tb.nation).badge.primary_camo;
             let shade = 0.42 + 0.58 * hp_frac;
             let bm = Mat4::from_translation(Vec3::new(mid.x, tb.deck_y + 0.15, mid.y))
                 * Mat4::from_rotation_y(yaw)
