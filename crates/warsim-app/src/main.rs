@@ -671,6 +671,7 @@ impl App {
             enable_bp_economy: init_mode.uses_live_economy(),
             starting_cp: 250.0,
             cp_income_mult: 1.0,
+            ai_start_cp_bonus: 0.0,
             fog_of_war: true,
             vp_limit: 1000.0,
             match_duration_min: 20,
@@ -942,13 +943,20 @@ impl App {
                 allow_custom_rosters: true,
                 tech_unlocked_start: setup.tech_unlocked_start,
             };
-            let sim = SimWorld::new_multiplayer_battle_full(
+            let mut sim = SimWorld::new_multiplayer_battle_full(
                 &self.map,
                 PlayerId(0),
                 self.nations.clone(),
                 rules,
                 &setup.sp_slots,
             );
+            if setup.ai_start_cp_bonus > 0.0 && sim.uses_live_economy {
+                for p in &mut sim.players {
+                    if p.is_ai {
+                        p.cp += setup.ai_start_cp_bonus;
+                    }
+                }
+            }
             let fc = sim
                 .player_state(PlayerId(0))
                 .map(|p| p.homebase.center)
@@ -971,6 +979,13 @@ impl App {
             );
             sim.set_weather_preference(setup.weather_pref);
             sim.set_ai_difficulty(setup.ai_difficulty);
+            if setup.ai_start_cp_bonus > 0.0 && sim.uses_live_economy {
+                if sim.side_idx(setup.enemy_nation) == 0 {
+                    sim.cp_deu += setup.ai_start_cp_bonus;
+                } else {
+                    sim.cp_rus += setup.ai_start_cp_bonus;
+                }
+            }
             let fc = sim.center_of_faction(setup.player_nation);
             let yaw_to_town = (self.map.town_center[0] - fc[0]).atan2(self.map.town_center[1] - fc[1]);
             let mut cam = RtsCamera::new([fc[0], 0.0, fc[1]], 340.0, yaw_to_town, 0.44);

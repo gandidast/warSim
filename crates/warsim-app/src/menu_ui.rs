@@ -91,8 +91,8 @@ pub const AI_TACTIC_OPTIONS: &[&str] = &[
     "Zufällig",
     "Ausgewogen",
     "Panzerkeil",
-    "Aufklärung & Luft",
-    "Artillerie & Verteidigung",
+    "Jäger & Hinterhalt",
+    "Luftsturm & Feuer",
 ];
 
 #[derive(Clone, Debug)]
@@ -117,6 +117,7 @@ pub struct SkirmishSetup {
     pub enable_bp_economy: bool,
     pub starting_cp: f32,
     pub cp_income_mult: f32,
+    pub ai_start_cp_bonus: f32,
     pub fog_of_war: bool,
     pub vp_limit: f32,
     pub match_duration_min: u16,
@@ -271,6 +272,21 @@ impl SkirmishSetup {
                 .iter()
                 .skip(1)
                 .any(|s| s.active && (s.team != 1 || s.roster_name != "Zufällig"))
+    }
+
+    /// Returns `Some(diff)` if all active AI slots share the same difficulty,
+    /// or `None` when individual slots have mixed difficulties.
+    pub fn uniform_active_ai_difficulty(&self) -> Option<AiDifficulty> {
+        let mut iter = self.sp_slots.iter().filter(|s| s.active && s.is_ai);
+        let Some(first) = iter.next() else {
+            return Some(self.ai_difficulty);
+        };
+        let d = first.ai_difficulty;
+        if iter.all(|s| s.ai_difficulty == d) {
+            Some(d)
+        } else {
+            None
+        }
     }
 }
 
@@ -1291,12 +1307,25 @@ pub fn build_main_menu(
                                 );
 
                                 ui.add_space(8.0);
-                                ui.label(
-                                    RichText::new("KI-SCHWIERIGKEIT")
-                                        .font(FontId::proportional(10.0))
-                                        .strong()
-                                        .color(TEXT_SECONDARY),
-                                );
+                                let uniform_diff = setup.uniform_active_ai_difficulty();
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("KI-SCHWIERIGKEIT")
+                                            .font(FontId::proportional(10.0))
+                                            .strong()
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    if uniform_diff.is_none() {
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            ui.label(
+                                                RichText::new("Gemischt (pro Slot)")
+                                                    .font(FontId::proportional(9.4))
+                                                    .strong()
+                                                    .color(BRASS_BRIGHT),
+                                            );
+                                        });
+                                    }
+                                });
                                 ui.add_space(3.0);
                                 ui.horizontal(|ui| {
                                     let diffs = AiDifficulty::all();
@@ -1304,7 +1333,7 @@ pub fn build_main_menu(
                                     let btn_w = (col_w - gap * (diffs.len() as f32 - 1.0)) / diffs.len() as f32;
                                     ui.spacing_mut().item_spacing.x = gap;
                                     for diff in diffs.iter().copied() {
-                                        let active = setup.ai_difficulty == diff;
+                                        let active = uniform_diff == Some(diff);
                                         let dcol = ai_difficulty_color(diff);
                                         let btn = egui::Button::new(
                                             RichText::new(diff.label_de())
@@ -1320,14 +1349,34 @@ pub fn build_main_menu(
                                         ));
                                         if ui.add(btn).on_hover_text(diff.desc_de()).clicked() {
                                             setup.ai_difficulty = diff;
+                                            for slot in setup.sp_slots.iter_mut().filter(|s| s.is_ai) {
+                                                slot.ai_difficulty = diff;
+                                            }
                                         }
                                     }
                                 });
-                                ui.label(
-                                    RichText::new(setup.ai_difficulty.desc_de())
-                                        .font(FontId::proportional(9.4))
-                                        .color(ai_difficulty_color(setup.ai_difficulty)),
-                                );
+                                if let Some(d) = uniform_diff {
+                                    ui.label(
+                                        RichText::new(d.desc_de())
+                                            .font(FontId::proportional(9.4))
+                                            .color(ai_difficulty_color(d)),
+                                    );
+                                } else {
+                                    let breakdown = setup
+                                        .sp_slots
+                                        .iter()
+                                        .filter(|s| s.active && s.is_ai)
+                                        .map(|s| format!("P{} {}", s.id.0 + 1, s.ai_difficulty.label_de()))
+                                        .collect::<Vec<_>>()
+                                        .join(" · ");
+                                    ui.label(
+                                        RichText::new(format!(
+                                            "Pro Slot: {breakdown} — Klick oben setzt alle KIs"
+                                        ))
+                                        .font(FontId::proportional(9.2))
+                                        .color(BRASS_BRIGHT),
+                                    );
+                                }
 
                                 ui.add_space(8.0);
                                 ui.label(
@@ -2080,6 +2129,7 @@ fn draw_sp_battle_config_modal(
                             setup.enable_bp_economy = setup.mission_mode.uses_live_economy();
                             setup.starting_cp = 250.0;
                             setup.cp_income_mult = 1.0;
+                            setup.ai_start_cp_bonus = 0.0;
                             setup.fog_of_war = true;
                             setup.vp_limit = 1000.0;
                             setup.match_duration_min = 20;
@@ -2329,6 +2379,9 @@ fn draw_sp_battle_config_modal(
                                 if setup.active_slot_count() == 2 && setup.sp_slots[1].active {
                                     setup.enemy_nation = setup.sp_slots[1].nation;
                                 }
+                                if let Some(d) = setup.uniform_active_ai_difficulty() {
+                                    setup.ai_difficulty = d;
+                                }
                             });
                     });
 
@@ -2389,6 +2442,41 @@ fn draw_sp_battle_config_modal(
                                         }
                                     }
                                 });
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new("KI-Start-Bonus (optional)")
+                                        .size(9.6)
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.horizontal_wrapped(|ui| {
+                                    for (v, lbl) in [
+                                        (0.0f32, "+0 (Fair)"),
+                                        (50.0, "+50"),
+                                        (100.0, "+100"),
+                                        (150.0, "+150"),
+                                    ] {
+                                        let act = (setup.ai_start_cp_bonus - v).abs() < 1.0;
+                                        let b = egui::Button::new(
+                                            RichText::new(lbl)
+                                                .font(FontId::monospace(9.0))
+                                                .color(if act { BRASS_BRIGHT } else { TEXT_PRIMARY }),
+                                        )
+                                        .fill(if act { BRASS_FILL } else { GLASS_BG });
+                                        if ui.add(b).clicked() {
+                                            setup.ai_start_cp_bonus = v;
+                                            if v > 0.0 {
+                                                setup.sp_rules_customized = true;
+                                            }
+                                        }
+                                    }
+                                });
+                                ui.label(
+                                    RichText::new(
+                                        "Kein KI-Geldcheat: Mittel–Hardcore spielen immer mit 1,0× BP-Einkommen.",
+                                    )
+                                    .size(8.6)
+                                    .color(TEXT_MUTED),
+                                );
                                 ui.add_space(6.0);
                                 if ui
                                     .checkbox(&mut setup.fog_of_war, "Nebel des Krieges (Fog of War)")
@@ -9187,6 +9275,7 @@ mod tests {
             enable_bp_economy: true,
             starting_cp: 250.0,
             cp_income_mult: 1.0,
+            ai_start_cp_bonus: 0.0,
             fog_of_war: true,
             vp_limit: 1000.0,
             match_duration_min: 20,
@@ -9401,6 +9490,11 @@ mod tests {
         setup.apply_quick_sp_setup(QuickSpSetup::Team3v3);
         assert_eq!(setup.active_slot_count(), 6);
         assert_eq!(setup.format_summary_de(), "3v3");
+        assert_eq!(setup.uniform_active_ai_difficulty(), Some(AiDifficulty::Hard));
+        setup.sp_slots[2].ai_difficulty = AiDifficulty::Easy;
+        assert_eq!(setup.uniform_active_ai_difficulty(), None);
+        setup.sp_slots[2].ai_difficulty = AiDifficulty::Hard;
+        assert_eq!(setup.uniform_active_ai_difficulty(), Some(AiDifficulty::Hard));
         let mut sp_in = egui::RawInput {
             screen_rect: Some(viewport),
             time: Some(2.0),

@@ -6835,15 +6835,17 @@ impl SimWorld {
                     self.players[idx].cp += inc * dt;
                 }
             } else {
-                let inc_deu = self.cp_income_for(NationId::Germany);
-                let inc_rus = self.cp_income_for(NationId::Russia);
-                self.cp_deu += inc_deu * dt;
-                self.cp_rus += inc_rus * dt;
+                let s0 = self.side_nations[0];
+                let s1 = self.side_nations[1];
+                let inc_0 = self.cp_income_for(s0);
+                let inc_1 = self.cp_income_for(s1);
+                self.cp_deu += inc_0 * dt;
+                self.cp_rus += inc_1 * dt;
                 if self.players.len() == 2 {
                     self.players[0].cp = self.cp_deu;
-                    self.players[0].cp_income_per_sec = inc_deu;
+                    self.players[0].cp_income_per_sec = inc_0;
                     self.players[1].cp = self.cp_rus;
-                    self.players[1].cp_income_per_sec = inc_rus;
+                    self.players[1].cp_income_per_sec = inc_1;
                 }
             }
         } else {
@@ -6960,19 +6962,9 @@ impl SimWorld {
             BattleScale::Large => (4, 3, 1, 1, 1, 1),
             BattleScale::Huge => (7, 5, 2, 2, 2, 2),
         };
-        match self.ai_difficulty {
-            AiDifficulty::Easy => {
-                mbt_n = mbt_n.saturating_sub(1).max(1);
-                ifv_n = ifv_n.saturating_sub(1).max(1);
-            }
-            AiDifficulty::Hard => {
-                mbt_n += 1;
-            }
-            AiDifficulty::Extreme | AiDifficulty::Hardcore => {
-                mbt_n += 1;
-                ifv_n += 1;
-            }
-            AiDifficulty::Medium => {}
+        if matches!(self.ai_difficulty, AiDifficulty::Easy) {
+            mbt_n = mbt_n.saturating_sub(1).max(1);
+            ifv_n = ifv_n.saturating_sub(1).max(1);
         }
         let mut wave_ids = self.spawn_battlegroup_ext(
             map,
@@ -11577,7 +11569,13 @@ impl SimWorld {
             .iter()
             .filter(|z| z.owner_team == Some(team))
             .count() as f32;
-        3.5 + owned * 2.5
+        let team_members = self
+            .players
+            .iter()
+            .filter(|p| p.team == team)
+            .count()
+            .max(1) as f32;
+        3.5 + (owned * 2.5) / team_members.sqrt()
     }
 
     pub fn strength_pct_for_player(&self, pid: PlayerId) -> f32 {
@@ -12099,12 +12097,14 @@ impl SimWorld {
             if rules.tech_unlocked_start >= 2 {
                 tech.unlocked.push(TechUpgradeId::UnlockTier3);
             }
-            for &doc in &slot.roster.doctrines {
-                if !matches!(doc, TechUpgradeId::UnlockTier2 | TechUpgradeId::UnlockTier3)
-                    && !tech.has(doc)
-                    && !tech.is_blocked_by_sibling(doc)
-                {
-                    tech.unlocked.push(doc);
+            if !rules.enable_bp_economy {
+                for &doc in &slot.roster.doctrines {
+                    if !matches!(doc, TechUpgradeId::UnlockTier2 | TechUpgradeId::UnlockTier3)
+                        && !tech.has(doc)
+                        && !tech.is_blocked_by_sibling(doc)
+                    {
+                        tech.unlocked.push(doc);
+                    }
                 }
             }
             world.players.push(SimPlayerState {
@@ -12123,7 +12123,11 @@ impl SimWorld {
                 cp_income_per_sec: 0.0,
                 vp: 0.0,
                 tech,
-                airstrike_charges: slot.roster.airstrike_sorties,
+                airstrike_charges: if rules.enable_bp_economy {
+                    0
+                } else {
+                    slot.roster.airstrike_sorties
+                },
                 drone_cooldown: 0.0,
                 initial_hp: 0.0,
                 strength_pct: 100.0,
@@ -16322,5 +16326,81 @@ mod tests {
             wdef.step(1.0 / 30.0, &map, &grid);
         }
         assert_eq!(wdef.outcome, BattleOutcome::Ongoing);
+    }
+
+    #[test]
+    fn multi_slot_live_economy_fair_no_free_doctrines_and_1v1_new_nation_income() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = NationCatalog::load_from_dir(&base).expect("load all 5 nations");
+        let map = MapData::flat(708, 4096.0, 65, 128, 10.0);
+
+        // 1. 1v1v1 live economy: ZERO free doctrines, ZERO free airstrike charges, equal CP & income.
+        let rules = MatchRules {
+            scale: BattleScale::Small,
+            mission_mode: MissionMode::Conquest,
+            enable_bp_economy: true,
+            starting_cp: 250.0,
+            cp_income_mult: 1.0,
+            ..MatchRules::default()
+        };
+        let mut slots = Vec::new();
+        for (idx, nat, diff) in [
+            (0u8, NationId::Germany, AiDifficulty::Medium),
+            (1u8, NationId::China, AiDifficulty::Hardcore),
+            (2u8, NationId::France, AiDifficulty::Hardcore),
+        ] {
+            let mut s = PlayerSlotConfig::empty(PlayerId(idx), nat, idx);
+            s.active = true;
+            s.is_ai = idx > 0;
+            s.ai_difficulty = diff;
+            let pr = crate::roster::builtin_presets_for(nations.get(nat), rules.scale, rules.mission_mode)
+                .into_iter()
+                .next()
+                .expect("preset");
+            assert!(!pr.roster.doctrines.is_empty(), "Preset carries doctrines for fixed-force modes");
+            s.roster = pr.roster;
+            s.roster_name = pr.name;
+            slots.push(s);
+        }
+        let w = SimWorld::new_multiplayer_battle_full(&map, PlayerId(0), nations.clone(), rules, &slots);
+        for p in &w.players {
+            assert!(
+                p.tech.unlocked.is_empty(),
+                "Live-economy player {:?} must NOT receive free doctrines, got {:?}",
+                p.id,
+                p.tech.unlocked
+            );
+            assert_eq!(p.airstrike_charges, 0, "No free off-map airstrikes in live economy");
+            assert!((p.cp - 250.0).abs() < 0.01);
+        }
+        let inc0 = w.cp_income_for_player(PlayerId(0));
+        let inc1 = w.cp_income_for_player(PlayerId(1));
+        let inc2 = w.cp_income_for_player(PlayerId(2));
+        assert!((inc0 - inc1).abs() < 0.01 && (inc1 - inc2).abs() < 0.01);
+
+        // 2. Classic 1v1 SP with non-DEU/RUS nations (France vs China) earns zone BP income.
+        let mut sp = SimWorld::new_battle_full(
+            &map,
+            NationId::France,
+            NationId::China,
+            nations,
+            BattleScale::Small,
+            MissionMode::Conquest,
+            709,
+            None,
+        );
+        sp.set_ai_difficulty(AiDifficulty::Hardcore);
+        let inc_before = sp.cp_income_for(NationId::France);
+        sp.zones[0].owner = Some(NationId::France);
+        let inc_after = sp.cp_income_for(NationId::France);
+        assert!(
+            (inc_after - inc_before - 3.0).abs() < 0.01,
+            "France must gain +3.0 BP/s from owned zone in 1v1 SP: before={inc_before}, after={inc_after}"
+        );
+        // Hardcore AI China gets exact same base income as player France (no income cheat).
+        sp.zones[0].owner = None;
+        let inc_fra = sp.cp_income_for(NationId::France);
+        let inc_chn = sp.cp_income_for(NationId::China);
+        assert!((inc_fra - inc_chn).abs() < 0.01);
     }
 }

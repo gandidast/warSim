@@ -334,6 +334,57 @@ impl SimWorld {
         let mut target_zones: Vec<[f32; 2]> = Vec::new();
         let prev_main = self.ai_brains[brain_idx].main_objective;
 
+        // Smart FFA leader-targeting (3+ teams): pressure the leader instead of dogpiling a weaker player!
+        let (ffa_leader_team, ffa_trailer_team): (Option<u8>, Option<u8>) = if is_mp
+            && diff.uses_counter_buying()
+        {
+            let mut enemy_teams: Vec<u8> = self
+                .players
+                .iter()
+                .map(|p| p.team)
+                .filter(|&t| t != my_team)
+                .collect();
+            enemy_teams.sort_unstable();
+            enemy_teams.dedup();
+            if enemy_teams.len() >= 2 {
+                let mut scores: Vec<(u8, f32)> = enemy_teams
+                    .into_iter()
+                    .map(|t| {
+                        let s = if self.mission_mode == crate::sim_types::MissionMode::Conquest {
+                            let z_owned = self
+                                .zones
+                                .iter()
+                                .filter(|z| z.owner_team == Some(t))
+                                .count() as f32;
+                            self.team_vp.get(t as usize).copied().unwrap_or(0.0) + z_owned * 25.0
+                        } else {
+                            self.players
+                                .iter()
+                                .filter(|p| p.team == t)
+                                .map(|p| self.strength_pct_for_player(p.id))
+                                .sum()
+                        };
+                        (t, s)
+                    })
+                    .collect();
+                scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                let lead = scores.first().copied();
+                let trail = scores.last().copied();
+                if let (Some((lt, ls)), Some((tt, ts))) = (lead, trail)
+                    && lt != tt
+                    && ls - ts > 15.0
+                {
+                    (Some(lt), Some(tt))
+                } else {
+                    (None, None)
+                }
+            } else {
+                (None, None)
+            }
+        } else {
+            (None, None)
+        };
+
         let mut best_zone: Option<([f32; 2], f32)> = None;
         let mut second_zone: Option<([f32; 2], f32)> = None;
 
@@ -366,6 +417,16 @@ impl SimWorld {
             if diff.uses_counter_buying() && !threat_here {
                 // Push where the enemy is weakest instead of slamming into a killbox!
                 score -= enemies_near as f32 * 28.0;
+                // FFA anti-dogpile: focus on the leading team, ease off the trailing player.
+                if let Some(lt) = ffa_leader_team
+                    && z.owner_team == Some(lt)
+                {
+                    score += if diff.uses_staged_waves() { 36.0 } else { 26.0 };
+                } else if let Some(tt) = ffa_trailer_team
+                    && z.owner_team == Some(tt)
+                {
+                    score -= 18.0;
+                }
             }
             if prev_main.is_some_and(|pm| dist_xz(pm, z.center) < 40.0) {
                 score += 20.0; // Hysteresis prevents flip-flopping
@@ -1587,7 +1648,30 @@ impl SimWorld {
             b3,
             TechUpgradeId::UnlockTier3,
         ];
+        // Frontline-first economy discipline (Hard+): don't greedily tech up if outnumbered on the ground!
+        let own_ground_combat = self
+            .units
+            .iter()
+            .filter(|u| {
+                u.alive
+                    && !u.archetype.role.is_air()
+                    && !u.archetype.role.is_logistics()
+                    && u.archetype.role != UnitRole::CommandVehicle
+                    && if is_mp { u.owner == pid } else { u.nation == nation }
+            })
+            .count();
+        let spotted_ground_enemies = enemy_details
+            .iter()
+            .filter(|e| !e.role.is_air() && !e.role.is_logistics())
+            .count();
+        let frontline_under_pressure =
+            diff.uses_counter_buying() && own_ground_combat + 1 < spotted_ground_enemies && cp < 450.0;
         for &upg in &upgrade_order {
+            if frontline_under_pressure
+                && matches!(upg, TechUpgradeId::UnlockTier2 | TechUpgradeId::UnlockTier3)
+            {
+                continue;
+            }
             if !tech.has(upg)
                 && !tech.is_blocked_by_sibling(upg)
                 && upg.prereq().is_none_or(|p| tech.has(p))
@@ -1831,7 +1915,7 @@ impl SimWorld {
                         if tier >= 2 && threat.aa <= 1 && threat.mbts >= 2 && own_helis < desired_helis {
                             118.0
                         } else if threat.aa >= 2 {
-                            -90.0
+                            -140.0
                         } else {
                             45.0
                         }
@@ -2588,5 +2672,51 @@ mod tests {
             _ => false,
         }).count();
         assert!(flanked >= 2, "Expected at least 2 armored units ordered to flank wings, got {flanked}");
+    }
+
+    #[test]
+    fn ffa_hardcore_ai_targets_vp_leader_instead_of_dogpiling_trailer() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = crate::nation::NationCatalog::load_from_dir(&base).expect("5 nations");
+        let map = MapData::flat(707, 4096.0, 65, 128, 10.0);
+
+        let rules = crate::sim_types::MatchRules {
+            scale: BattleScale::Tiny,
+            mission_mode: MissionMode::Conquest,
+            enable_bp_economy: true,
+            ..Default::default()
+        };
+        let mut s0 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(0), NationId::Germany, 0);
+        s0.active = true;
+        s0.is_ai = false;
+        let mut s1 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(1), NationId::China, 1);
+        s1.active = true;
+        s1.is_ai = true;
+        s1.ai_difficulty = AiDifficulty::Hardcore;
+        let mut s2 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(2), NationId::France, 2);
+        s2.active = true;
+        s2.is_ai = true;
+        s2.ai_difficulty = AiDifficulty::Hardcore;
+
+        let mut w = SimWorld::new_multiplayer_battle_full(&map, PlayerId(0), nations, rules, &[s0, s1, s2]);
+        // Position zones equidistant from P2, with P0 trailing (0 VP) and P1 leading (450 VP).
+        let p2_c = w.players[2].homebase.center;
+        w.zones[0].center = [p2_c[0] + 400.0, p2_c[1]];
+        w.zones[0].owner_team = Some(0);
+        w.zones[1].center = [p2_c[0] + 400.0, p2_c[1] + 50.0];
+        w.zones[1].owner_team = Some(1);
+        w.zones[2].center = [p2_c[0] + 1500.0, p2_c[1]];
+        w.zones[2].owner_team = None;
+        w.team_vp[0] = 0.0;
+        w.team_vp[1] = 450.0;
+        w.team_vp[2] = 100.0;
+        let leader_z = w.zones[1].center;
+
+        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map);
+        let chosen = w.ai_brains[2].main_objective.expect("main objective");
+        assert!(
+            dist_xz(chosen, leader_z) < 10.0,
+            "FFA Hardcore AI should pressure VP leader's zone ({leader_z:?}), got {chosen:?}"
+        );
     }
 }

@@ -258,10 +258,10 @@ impl AiDifficulty {
     pub fn desc_de(self) -> &'static str {
         match self {
             Self::Easy => "Ruhiger Gegner (0,78× BP, direkte Vorstöße, keine Luftschläge) — ideal zum Einstieg.",
-            Self::Medium => "Faires Budget (1,0× BP) — solide Verbundwaffen, FlaK-Schirm, Häuserkampf & Nebel-Rückzug.",
-            Self::Hard => "Faires Budget (1,0× BP) — Konter-Käufe, Schwerpunkt & Flanken, Konterbatterie, Waldrand-Hinterhalte & Drohnen.",
-            Self::Extreme => "Faires Budget (1,0× BP) — gesammelte Angriffswellen, Shoot-and-Scoot-Artillerie, Nebelwände, Stealth-Aufklärer & Luftlandungen.",
-            Self::Hardcore => "Faires Budget (1,0× BP) — Meister-Kommandeur: Bedrohungs-Heatmap, koordiniertes Drohne+Arty+CAS+Panzer-Timing & perfektes Mikro.",
+            Self::Medium => "100% faires Budget (kein Geld-Cheat) — solide Verbundwaffen, FlaK-Schirm, Häuserkampf & Nebel-Rückzug.",
+            Self::Hard => "100% faires Budget (kein Geld-Cheat) — Konter-Käufe, Schwerpunkt & Flanken, Konterbatterie, Hinterhalte & Drohnen.",
+            Self::Extreme => "100% faires Budget (kein Geld-Cheat) — gesammelte Angriffswellen, Shoot-and-Scoot-Artillerie, Nebelwände & Stealth-Aufklärer.",
+            Self::Hardcore => "100% faires Budget (kein Geld-Cheat) — Meister-Kommandeur: Bedrohungs-Heatmap, FFA-Fokus auf Führende & koordiniertes Timing.",
         }
     }
 
@@ -300,9 +300,9 @@ impl AiDifficulty {
         match self {
             Self::Easy => 1.50,
             Self::Medium => 1.00,
-            Self::Hard => 0.65,
-            Self::Extreme => 0.45,
-            Self::Hardcore => 0.30,
+            Self::Hard => 0.85,
+            Self::Extreme => 0.72,
+            Self::Hardcore => 0.62,
         }
     }
 
