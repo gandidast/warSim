@@ -334,56 +334,88 @@ impl SimWorld {
         let mut target_zones: Vec<[f32; 2]> = Vec::new();
         let prev_main = self.ai_brains[brain_idx].main_objective;
 
-        // Smart FFA leader-targeting (3+ teams): pressure the leader instead of dogpiling a weaker player!
-        let (ffa_leader_team, ffa_trailer_team): (Option<u8>, Option<u8>) = if is_mp
-            && diff.uses_counter_buying()
-        {
-            let mut enemy_teams: Vec<u8> = self
-                .players
-                .iter()
-                .map(|p| p.team)
-                .filter(|&t| t != my_team)
-                .collect();
-            enemy_teams.sort_unstable();
-            enemy_teams.dedup();
-            if enemy_teams.len() >= 2 {
-                let mut scores: Vec<(u8, f32)> = enemy_teams
-                    .into_iter()
-                    .map(|t| {
-                        let s = if self.mission_mode == crate::sim_types::MissionMode::Conquest {
+        // Smart FFA leader-targeting (3+ teams): pressure the leader aggressively instead of dogpiling a weaker player!
+        let my_zones_owned = self
+            .zones
+            .iter()
+            .filter(|z| {
+                if is_mp {
+                    z.owner_team == Some(my_team)
+                } else {
+                    z.owner == Some(nation)
+                }
+            })
+            .count();
+        let (ffa_leader_team, ffa_trailer_team, ffa_leader_urgency): (Option<u8>, Option<u8>, f32) =
+            if is_mp && diff.uses_counter_buying() {
+                let mut enemy_teams: Vec<u8> = self
+                    .players
+                    .iter()
+                    .map(|p| p.team)
+                    .filter(|&t| t != my_team)
+                    .collect();
+                enemy_teams.sort_unstable();
+                enemy_teams.dedup();
+                if enemy_teams.len() >= 2 {
+                    let my_score = if self.mission_mode == crate::sim_types::MissionMode::Conquest {
+                        let z_owned = my_zones_owned as f32;
+                        self.team_vp.get(my_team as usize).copied().unwrap_or(0.0) + z_owned * 25.0
+                    } else {
+                        self.players
+                            .iter()
+                            .filter(|p| p.team == my_team)
+                            .map(|p| self.strength_pct_for_player(p.id))
+                            .sum()
+                    };
+                    let mut scores: Vec<(u8, f32, usize)> = enemy_teams
+                        .into_iter()
+                        .map(|t| {
                             let z_owned = self
                                 .zones
                                 .iter()
                                 .filter(|z| z.owner_team == Some(t))
-                                .count() as f32;
-                            self.team_vp.get(t as usize).copied().unwrap_or(0.0) + z_owned * 25.0
+                                .count();
+                            let s = if self.mission_mode == crate::sim_types::MissionMode::Conquest {
+                                self.team_vp.get(t as usize).copied().unwrap_or(0.0)
+                                    + z_owned as f32 * 25.0
+                            } else {
+                                self.players
+                                    .iter()
+                                    .filter(|p| p.team == t)
+                                    .map(|p| self.strength_pct_for_player(p.id))
+                                    .sum()
+                            };
+                            (t, s, z_owned)
+                        })
+                        .collect();
+                    scores.sort_by(|a, b| b.1.total_cmp(&a.1));
+                    let lead = scores.first().copied();
+                    let trail = scores.last().copied();
+                    if let (Some((lt, ls, l_zones)), Some((tt, ts, _))) = (lead, trail)
+                        && lt != tt
+                        && (ls - ts > 10.0 || (l_zones >= 2 && my_zones_owned == 0))
+                    {
+                        let urgency = if self.mission_mode == crate::sim_types::MissionMode::Conquest
+                        {
+                            let leader_vp = self.team_vp.get(lt as usize).copied().unwrap_or(0.0);
+                            let mut u = (leader_vp / self.vp_limit.max(1.0)).clamp(0.0, 1.0);
+                            if l_zones >= 2 {
+                                u = u.max(0.35);
+                            }
+                            u
                         } else {
-                            self.players
-                                .iter()
-                                .filter(|p| p.team == t)
-                                .map(|p| self.strength_pct_for_player(p.id))
-                                .sum()
+                            ((ls - my_score).max(0.0) / 100.0).clamp(0.0, 1.0)
                         };
-                        (t, s)
-                    })
-                    .collect();
-                scores.sort_by(|a, b| b.1.total_cmp(&a.1));
-                let lead = scores.first().copied();
-                let trail = scores.last().copied();
-                if let (Some((lt, ls)), Some((tt, ts))) = (lead, trail)
-                    && lt != tt
-                    && ls - ts > 15.0
-                {
-                    (Some(lt), Some(tt))
+                        (Some(lt), Some(tt), urgency)
+                    } else {
+                        (None, None, 0.0)
+                    }
                 } else {
-                    (None, None)
+                    (None, None, 0.0)
                 }
             } else {
-                (None, None)
-            }
-        } else {
-            (None, None)
-        };
+                (None, None, 0.0)
+            };
 
         let mut best_zone: Option<([f32; 2], f32)> = None;
         let mut second_zone: Option<([f32; 2], f32)> = None;
@@ -415,17 +447,25 @@ impl SimWorld {
             };
             score -= d_to_fc * 0.018;
             if diff.uses_counter_buying() && !threat_here {
-                // Push where the enemy is weakest instead of slamming into a killbox!
-                score -= enemies_near as f32 * 28.0;
-                // FFA anti-dogpile: focus on the leading team, ease off the trailing player.
-                if let Some(lt) = ffa_leader_team
-                    && z.owner_team == Some(lt)
-                {
-                    score += if diff.uses_staged_waves() { 36.0 } else { 26.0 };
+                let is_leader_zone = ffa_leader_team.is_some_and(|lt| z.owner_team == Some(lt));
+                // Cap fortification avoidance so AIs still break turtling leaders instead of ignoring them!
+                let enemy_pen_scale = if is_leader_zone || my_zones_owned == 0 {
+                    7.0
+                } else {
+                    13.0
+                };
+                score -= (enemies_near as f32 * enemy_pen_scale).min(42.0);
+                // Dynamic FFA anti-dogpile: escalate pressure on the leading team as their VP climbs.
+                if is_leader_zone {
+                    let base_lead = if diff.uses_staged_waves() { 44.0 } else { 32.0 };
+                    score += base_lead + ffa_leader_urgency * 65.0;
+                    if my_zones_owned == 0 {
+                        score += 18.0;
+                    }
                 } else if let Some(tt) = ffa_trailer_team
                     && z.owner_team == Some(tt)
                 {
-                    score -= 18.0;
+                    score -= 22.0;
                 }
             }
             if prev_main.is_some_and(|pm| dist_xz(pm, z.center) < 40.0) {
@@ -527,6 +567,7 @@ impl SimWorld {
         };
 
         // Update staged wave state on Extreme+.
+        let prev_wave = self.ai_brains[brain_idx].wave_state;
         let wave_state = if diff.uses_staged_waves() {
             let mut total_assault = 0usize;
             let mut ready_near_staging = 0usize;
@@ -553,34 +594,42 @@ impl SimWorld {
                 }
             }
             let max_wait = if diff.uses_threat_avoidance() {
-                11.0
+                18.0
             } else {
-                14.0
+                20.0
             };
-            let prev = self.ai_brains[brain_idx].wave_state;
-            match prev {
+            match prev_wave {
                 WaveState::Gathering { started_at } => {
                     if defense_emergency
-                        || ready_near_staging >= 3
-                        || (total_assault > 0 && ready_near_staging * 2 >= total_assault)
+                        || ready_near_staging >= 5
+                        || (total_assault > 0 && ready_near_staging * 5 >= total_assault * 3)
                         || (now - started_at) >= max_wait
                     {
                         WaveState::Assaulting { started_at: now }
                     } else {
-                        prev
+                        prev_wave
                     }
                 }
                 WaveState::Assaulting { started_at } => {
-                    if !defense_emergency && (now - started_at) >= 36.0 && assault_near_obj < 2 && total_assault >= 3 {
+                    if !defense_emergency
+                        && ffa_leader_urgency < 0.45
+                        && !(my_zones_owned == 0 && assault_near_obj >= 1)
+                        && (now - started_at) >= 42.0
+                        && assault_near_obj < 2
+                        && total_assault >= 3
+                    {
                         WaveState::Gathering { started_at: now }
                     } else {
-                        prev
+                        prev_wave
                     }
                 }
             }
         } else {
             WaveState::Assaulting { started_at: now }
         };
+        let wave_just_launched = matches!(prev_wave, WaveState::Gathering { .. })
+            && matches!(wave_state, WaveState::Assaulting { .. });
+        let main_obj_shifted = prev_main.is_some_and(|pm| dist_xz(pm, main_obj) > 200.0);
 
         self.ai_brains[brain_idx].remembered_enemies = remembered;
         self.ai_brains[brain_idx].main_objective = Some(main_obj);
@@ -971,19 +1020,20 @@ impl SimWorld {
                 }
             }
 
-            // --- Stage 5e: Indirect Artillery (Shoot-and-Scoot, Counter-Battery, Smoke Barrage) ---
+            // --- Stage 5e: Indirect Artillery (3-round Salvo Shoot-and-Scoot, Counter-Battery, Smoke Barrage) ---
             if is_indirect {
                 let prev_a = prev_arty_ammo
                     .iter()
                     .find(|(id, _)| *id == uid)
                     .map(|(_, a)| *a);
-                arty_ammo_snapshot.push((uid, ammo));
+                let baseline_ammo = match prev_a {
+                    Some(pa) if ammo <= pa => pa,
+                    _ => ammo,
+                };
+                let shots_fired_here = baseline_ammo.saturating_sub(ammo);
 
-                // Shoot-and-Scoot after firing!
-                if diff.uses_shoot_and_scoot()
-                    && let Some(pa) = prev_a
-                    && ammo < pa
-                {
+                // Shoot-and-Scoot after firing a 3-round salvo (or immediately if taking hits)!
+                if diff.uses_shoot_and_scoot() && (shots_fired_here >= 3 || hit_recently) {
                     let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
                     let shift = [
                         (pos_xz[0] + right[0] * side * 120.0).clamp(32.0, map.size_m - 32.0),
@@ -991,22 +1041,22 @@ impl SimWorld {
                     ];
                     let safe_shift = self.find_nearby_cover_spot(map, shift, 70.0, false);
                     self.issue_move_formation(map, &[uid], safe_shift, OrderMoveMode::Move);
+                    arty_ammo_snapshot.push((uid, ammo));
                     continue;
                 }
+                arty_ammo_snapshot.push((uid, baseline_ammo));
 
                 // Assault Smoke Barrage in front of enemy AT positions!
                 if diff.uses_smoke_barrage()
                     && matches!(wave_state, WaveState::Assaulting { .. })
-                    && now >= self.ai_brains[brain_idx].last_smoke_barrage + 28.0
+                    && now >= self.ai_brains[brain_idx].last_smoke_barrage + 20.0
                     && let Some(&at_pos) = threat.at_killzones.iter().find(|&&kp| {
                         let d = dist_xz(pos_xz, kp);
                         d >= min_r
                             && d <= max_r
                             && own_combat_pts
                                 .iter()
-                                .filter(|&&op| dist_xz(op, kp) < 560.0)
-                                .count()
-                                >= 2
+                                .any(|&op| dist_xz(op, kp) < 780.0)
                     })
                 {
                     let smoke_pt = [
@@ -1057,6 +1107,11 @@ impl SimWorld {
                             if m.was_garrisoned {
                                 score += 55.0;
                             }
+                            if m.role == UnitRole::Logistics {
+                                score += 75.0;
+                            } else if m.role == UnitRole::MainBattleTank {
+                                score += 32.0;
+                            }
                             if matches!(
                                 m.role,
                                 UnitRole::AtgmTeam
@@ -1064,6 +1119,13 @@ impl SimWorld {
                                     | UnitRole::SelfPropelledArtillery
                             ) {
                                 score += 45.0;
+                            }
+                            if self
+                                .zones
+                                .iter()
+                                .any(|z| dist_xz(m.pos, z.center) < z.radius_m + 90.0)
+                            {
+                                score += 30.0;
                             }
                         }
                         if let Some(bc) = enemy_armor_blob
@@ -1130,9 +1192,17 @@ impl SimWorld {
                 continue;
             }
 
-            // --- Stage 6b: Stealth Recon & ATGM Overwatch / Relocation when Spotted ---
+            // --- Stage 6b: Stealth Recon & ATGM Overwatch / Relocation when Threatened ---
             if diff.uses_stealth_scouting() && matches!(role, UnitRole::Recon | UnitRole::AtgmTeam) {
-                if (spotted_by_foe || hit_recently) && !known_enemies.is_empty() {
+                let should_evade = if role == UnitRole::Recon {
+                    spotted_by_foe || hit_recently
+                } else {
+                    let foe_too_close = enemy_details
+                        .iter()
+                        .any(|e| dist_xz(pos_xz, e.pos) < 340.0);
+                    hit_recently || hp_frac < 0.80 || (spotted_by_foe && foe_too_close)
+                };
+                if should_evade && !known_enemies.is_empty() {
                     if smoke_charges > 0 && hit_recently {
                         self.issue_pop_smoke(&[uid]);
                     }
@@ -1243,9 +1313,12 @@ impl SimWorld {
                 }
             }
 
-            // --- Stage 7a: Hardcore local outnumber kiting ---
+            // --- Stage 7a: Hardcore local outnumber kiting (disabled during active objective assaults) ---
+            let committed_assault = matches!(wave_state, WaveState::Assaulting { .. })
+                && dist_xz(pos_xz, main_obj) < 520.0;
             if diff.uses_threat_avoidance()
                 && !defense_emergency
+                && !committed_assault
                 && matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle)
                 && !enemy_details.is_empty()
             {
@@ -1257,7 +1330,7 @@ impl SimWorld {
                     .iter()
                     .filter(|&&op| dist_xz(pos_xz, op) < 550.0)
                     .count();
-                if foes_near >= friends_near + 2 {
+                if friends_near <= 2 && foes_near >= friends_near + 3 {
                     let near_e = nearest_point(pos_xz, &known_enemies);
                     let dx = pos_xz[0] - near_e[0];
                     let dz = pos_xz[1] - near_e[1];
@@ -1311,12 +1384,38 @@ impl SimWorld {
                 }
             }
 
-            // --- Stage 7c: Operational Wave Staging / Flanking / Threat-Avoidance Advance ---
-            if matches!(order, UnitOrder::Idle) {
-                let is_flanker = diff.uses_flanking()
-                    && (is_amphibious
-                        || matches!(role, UnitRole::Recon | UnitRole::InfantryFightingVehicle)
-                        || uid.0 % 3 == 0);
+            // --- Stage 7c: Operational Wave Staging / Two-Phase Flanking / Direct Zone Capture ---
+            let is_flanker = diff.uses_flanking()
+                && (is_amphibious
+                    || matches!(role, UnitRole::Recon)
+                    || (matches!(
+                        role,
+                        UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle
+                    ) && uid.0 % 3 == 0));
+            let order_at_staging = matches!(
+                order,
+                UnitOrder::AttackMove { target, .. } if dist_xz(target, staging_pt) < 260.0
+            );
+            let flanker_reached_wing = is_flanker
+                && matches!(
+                    order,
+                    UnitOrder::AttackMove { target, .. }
+                        if dist_xz(pos_xz, target) < 120.0 && dist_xz(pos_xz, main_obj) > 140.0
+                );
+            let should_reissue = matches!(order, UnitOrder::Idle)
+                || (wave_just_launched
+                    && order_at_staging
+                    && matches!(
+                        role,
+                        UnitRole::MainBattleTank
+                            | UnitRole::InfantryFightingVehicle
+                            | UnitRole::LineInfantry
+                    ))
+                || (main_obj_shifted
+                    && matches!(wave_state, WaveState::Assaulting { .. })
+                    && matches!(order, UnitOrder::AttackMove { .. }))
+                || flanker_reached_wing;
+            if should_reissue {
                 let eng_near = enemy_details.iter().any(|e| dist_xz(pos_xz, e.pos) < 650.0);
                 let formation = if matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle) {
                     FormationKind::Wedge
@@ -1339,26 +1438,47 @@ impl SimWorld {
                         ];
                         self.find_nearby_cover_spot(map, hold_raw, 95.0, role.is_infantry())
                     } else if is_amphibious {
-                        // Deep outer flank exploitation (amphibious vehicles cross rivers without bridges!).
-                        [
+                        // Two-phase deep outer flank exploitation: swing wide, then turn inward onto zone/rear!
+                        let wing = [
                             (bc[0] + right[0] * side * 520.0 - axis[0] * 180.0)
                                 .clamp(40.0, map.size_m - 40.0),
                             (bc[1] + right[1] * side * 520.0 - axis[1] * 180.0)
                                 .clamp(40.0, map.size_m - 40.0),
-                        ]
-                    } else if is_flanker || matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle) {
-                        // Split fast armor/IFVs/flanking MBTs onto both ±420m crossfire wings!
+                        ];
+                        if dist_xz(pos_xz, wing) < 170.0 {
+                            if dist_xz(bc, main_obj) > 250.0 && dist_xz(pos_xz, bc) < dist_xz(pos_xz, main_obj) {
+                                bc
+                            } else {
+                                main_obj
+                            }
+                        } else {
+                            wing
+                        }
+                    } else if is_flanker
+                        || (matches!(role, UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle)
+                            && uid.0 % 3 != 1)
+                    {
+                        // Split flanking armor onto both ±420m wings while ~1/3 pins/caps main_obj directly;
+                        // once at the wing, turn inward into main_obj / the armor blob's flank!
                         let wing = if side < 0.0 {
                             blob_left_wing.unwrap_or(flank_obj)
                         } else {
                             blob_right_wing.unwrap_or(flank_obj)
                         };
-                        let off_a = ((uid.0 as f32) * 1.7).sin() * 28.0;
-                        let off_b = ((uid.0 as f32) * 2.3).cos() * 28.0;
-                        [
-                            (wing[0] + off_a).clamp(32.0, map.size_m - 32.0),
-                            (wing[1] + off_b).clamp(32.0, map.size_m - 32.0),
-                        ]
+                        if dist_xz(pos_xz, wing) < 170.0 {
+                            if dist_xz(bc, main_obj) > 250.0 && dist_xz(pos_xz, bc) < dist_xz(pos_xz, main_obj) {
+                                bc
+                            } else {
+                                main_obj
+                            }
+                        } else {
+                            let off_a = ((uid.0 as f32) * 1.7).sin() * 28.0;
+                            let off_b = ((uid.0 as f32) * 2.3).cos() * 28.0;
+                            [
+                                (wing[0] + off_a).clamp(32.0, map.size_m - 32.0),
+                                (wing[1] + off_b).clamp(32.0, map.size_m - 32.0),
+                            ]
+                        }
                     } else {
                         main_obj
                     }
@@ -1374,20 +1494,30 @@ impl SimWorld {
                     let off_b = ((uid.0 as f32) * 2.3).cos() * 28.0;
                     let side = if uid.0 % 2 == 0 { 1.0 } else { -1.0 };
                     let mut raw_goal = if is_amphibious && diff.uses_flanking() {
-                        [
+                        let flank_pt = [
                             (flank_obj[0] + right[0] * side * 520.0)
                                 .clamp(36.0, map.size_m - 36.0),
                             (flank_obj[1] + right[1] * side * 520.0)
                                 .clamp(36.0, map.size_m - 36.0),
-                        ]
+                        ];
+                        if dist_xz(pos_xz, flank_pt) < 170.0 {
+                            main_obj
+                        } else {
+                            flank_pt
+                        }
                     } else if is_flanker {
                         let lat = side * (220.0 + ((uid.0 % 3) as f32) * 35.0);
-                        [
+                        let flank_pt = [
                             (flank_obj[0] + right[0] * lat * 0.45 + off_a * 0.3)
                                 .clamp(24.0, map.size_m - 24.0),
                             (flank_obj[1] + right[1] * lat * 0.45 + off_b * 0.3)
                                 .clamp(24.0, map.size_m - 24.0),
-                        ]
+                        ];
+                        if dist_xz(pos_xz, flank_pt) < 170.0 {
+                            main_obj
+                        } else {
+                            flank_pt
+                        }
                     } else if role == UnitRole::Recon {
                         [
                             (main_obj[0] + right[0] * side * 95.0).clamp(24.0, map.size_m - 24.0),
@@ -1521,7 +1651,7 @@ impl SimWorld {
                         .find(|a| a.role.is_strike_aircraft())
                         .map(|j| j.id.clone());
                     if let Some(jid) = jet_id
-                        && self.call_airstrike(map, nation, &jid, tgt)
+                        && self.call_airstrike_for_player(map, pid, nation, &jid, tgt)
                     {
                         self.ai_mark_airstrike(pid, nation);
                     }
@@ -1614,6 +1744,8 @@ impl SimWorld {
             };
             let s2 = if threat.helis + threat.jets > 0 {
                 TechUpgradeId::DoctrineAirDefenseNet
+            } else if threat.mbts >= 3 {
+                TechUpgradeId::DoctrinePrecisionArty
             } else {
                 TechUpgradeId::DoctrinePrecisionArty
             };
@@ -1718,9 +1850,8 @@ impl SimWorld {
         };
         if diff.uses_airstrikes()
             && tier >= 2
-            && !is_mp
             && self.sim_time_sec >= last_strike + diff.airstrike_cd_sec()
-            && enemy_details.len() >= 2
+            && (enemy_details.len() >= 2 || enemy_armor_blob.is_some())
             && let Some(tgt) = pick_high_value_ground_cluster(enemy_details, &threat.aa_positions)
         {
             let jet_info = self
@@ -1731,7 +1862,7 @@ impl SimWorld {
                 .map(|j| (j.id.clone(), j.cost_cp as f32));
             if let Some((jid, jcost)) = jet_info
                 && cp >= jcost
-                && self.call_airstrike(map, nation, &jid, tgt)
+                && self.call_airstrike_for_player(map, pid, nation, &jid, tgt)
             {
                 self.ai_mark_airstrike(pid, nation);
                 self.ai_mark_econ(pid, nation);
@@ -1841,9 +1972,9 @@ impl SimWorld {
                     UnitRole::StrikeAircraft => {
                         if a.tech_tier <= tier
                             && own_jets < 3
-                            && (enemy_armor_blob.is_some() || (threat.aa <= 1 && threat.mbts >= 4))
+                            && (enemy_armor_blob.is_some() || (threat.aa <= 1 && threat.mbts >= 3))
                         {
-                            126.0
+                            128.0
                         } else {
                             -35.0
                         }
@@ -1858,7 +1989,9 @@ impl SimWorld {
                         }
                     }
                     UnitRole::AtgmTeam => {
-                        if own_atgms < desired_atgms && threat.mbts >= own_mbts {
+                        if own_atgms < desired_atgms && threat.mbts >= 3 {
+                            126.0
+                        } else if own_atgms < desired_atgms && threat.mbts >= own_mbts {
                             122.0
                         } else if own_atgms < desired_atgms {
                             92.0
@@ -1878,7 +2011,9 @@ impl SimWorld {
                         }
                     }
                     UnitRole::SelfPropelledArtillery => {
-                        if own_arty < desired_arty
+                        if own_arty < desired_arty && threat.mbts >= 3 {
+                            114.0
+                        } else if own_arty < desired_arty
                             && (enemy_armor_blob.is_some()
                                 || threat.garrisoned_inf > 0
                                 || threat.atgms > 0
@@ -2197,6 +2332,7 @@ fn pick_high_value_ground_cluster(
             if !o.role.is_air() && dist_xz(e.pos, o.pos) <= 95.0 {
                 score += match o.role {
                     UnitRole::MainBattleTank => 4.0,
+                    UnitRole::Logistics => 4.2,
                     UnitRole::SelfPropelledArtillery => 4.0,
                     UnitRole::AirDefense => 4.5,
                     UnitRole::AtgmTeam => 3.0,
@@ -2210,7 +2346,7 @@ fn pick_high_value_ground_cluster(
             .filter(|&&ap| dist_xz(e.pos, ap) < 1300.0)
             .count();
         if aa_cover >= 2 && e.role != UnitRole::AirDefense {
-            score -= 6.0;
+            score -= if score >= 10.0 { 3.5 } else { 6.0 };
         }
         if best.is_none_or(|(_, bs)| score > bs) {
             best = Some((e.pos, score));
@@ -2223,6 +2359,7 @@ fn matchup_target_score(my_role: UnitRole, foe_role: UnitRole, hp_frac: f32, dis
     let base = match my_role {
         UnitRole::MainBattleTank | UnitRole::AtgmTeam | UnitRole::AttackHelicopter => match foe_role {
             UnitRole::AtgmTeam => 130.0,
+            UnitRole::Logistics => 126.0,
             UnitRole::MainBattleTank => 115.0,
             UnitRole::AirDefense => 110.0,
             UnitRole::SelfPropelledArtillery => 108.0,
@@ -2231,6 +2368,7 @@ fn matchup_target_score(my_role: UnitRole, foe_role: UnitRole, hp_frac: f32, dis
         },
         UnitRole::InfantryFightingVehicle | UnitRole::LineInfantry => match foe_role {
             UnitRole::AtgmTeam => 125.0,
+            UnitRole::Logistics => 122.0,
             UnitRole::LineInfantry => 110.0,
             UnitRole::Recon => 105.0,
             UnitRole::AirDefense => 95.0,
@@ -2440,7 +2578,7 @@ mod tests {
         }
         w.building_hp[0] = w.building_max_hp[0] * 0.20; // Critically damaged building!
 
-        // Seed previous SPG ammo higher than current ammo to simulate just-fired!
+        // Seed previous SPG ammo 1 higher than current -> should NOT scoot prematurely after 1 round!
         let cur_ammo = w.find_unit(spg_id).unwrap().ammo;
         w.ai_brains[1].arty_last_ammo = vec![(spg_id, cur_ammo + 1)];
 
@@ -2456,10 +2594,18 @@ mod tests {
         assert_eq!(r_after.fire_rule, FireRule::HoldFire);
         assert!(matches!(r_after.order, UnitOrder::MoveTo { .. }));
 
-        // 2. SPG Shoot-and-Scoot triggered immediately after ammo dropped.
+        // 2a. SPG does NOT shoot-and-scoot after only 1 shot (fires full 3-round salvo first).
+        assert!(
+            !matches!(w.find_unit(spg_id).unwrap().order, UnitOrder::MoveTo { .. }),
+            "Extreme AI SPG should finish its 3-round salvo before scooting"
+        );
+
+        // 2b. SPG Shoot-and-Scoot triggered once 3 rounds have been fired from this position.
+        w.ai_brains[1].arty_last_ammo = vec![(spg_id, cur_ammo + 3)];
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map);
         assert!(
             matches!(w.find_unit(spg_id).unwrap().order, UnitOrder::MoveTo { .. }),
-            "Extreme AI SPG must shoot-and-scoot after firing"
+            "Extreme AI SPG must shoot-and-scoot after firing a 3-round salvo"
         );
 
         // 3. Infantry evacuated critically damaged building.
@@ -2717,6 +2863,235 @@ mod tests {
         assert!(
             dist_xz(chosen, leader_z) < 10.0,
             "FFA Hardcore AI should pressure VP leader's zone ({leader_z:?}), got {chosen:?}"
+        );
+    }
+
+    #[test]
+    fn hardcore_ai_breaks_turtle_pressures_fortified_leader_targets_logistics_and_calls_cas() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = crate::nation::NationCatalog::load_from_dir(&base).expect("5 nations");
+        let map = MapData::flat(710, 4096.0, 65, 128, 10.0);
+
+        let rules = crate::sim_types::MatchRules {
+            scale: BattleScale::Small,
+            mission_mode: MissionMode::Conquest,
+            enable_bp_economy: true,
+            ..Default::default()
+        };
+        let mut s0 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(0), NationId::Britain, 0);
+        s0.active = true;
+        s0.is_ai = false;
+        let mut s1 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(1), NationId::Germany, 1);
+        s1.active = true;
+        s1.is_ai = true;
+        s1.ai_difficulty = AiDifficulty::Hardcore;
+        let mut s2 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(2), NationId::France, 2);
+        s2.active = true;
+        s2.is_ai = true;
+        s2.ai_difficulty = AiDifficulty::Hardcore;
+
+        let mut w = SimWorld::new_multiplayer_battle_full(&map, PlayerId(0), nations.clone(), rules, &[s0, s1, s2]);
+        w.units.clear();
+        w.team_vp[0] = 600.0;
+        w.team_vp[1] = 50.0;
+        w.team_vp[2] = 50.0;
+
+        // Place zones near center so ATGM overwatch positions stay well inside the map bounds.
+        let p2_c = w.players[2].homebase.center;
+        w.zones[0].center = [1948.0, 2048.0];
+        w.zones[0].owner_team = Some(1);
+        w.zones[1].center = [2048.0, 2048.0];
+        w.zones[1].owner_team = Some(0);
+        w.zones[2].center = [3200.0, 2048.0];
+        w.zones[2].owner_team = None;
+        let leader_z = w.zones[1].center;
+        let foe_mid = [
+            0.5 * (w.players[0].homebase.center[0] + w.players[1].homebase.center[0]),
+            0.5 * (w.players[0].homebase.center[1] + w.players[1].homebase.center[1]),
+        ];
+        let ax_dx = foe_mid[0] - p2_c[0];
+        let ax_dz = foe_mid[1] - p2_c[1];
+        let ax_len = (ax_dx * ax_dx + ax_dz * ax_dz).sqrt().max(1.0);
+        let axis = [ax_dx / ax_len, ax_dz / ax_len];
+        let right = [-axis[1], axis[0]];
+
+        let gbr_cfg = nations.get(NationId::Britain);
+        let fra_cfg = nations.get(NationId::France);
+        let chal = gbr_cfg.units.iter().find(|u| u.role == UnitRole::MainBattleTank).unwrap().clone();
+        let log_arch = gbr_cfg.units.iter().find(|u| u.role == UnitRole::Logistics).unwrap().clone();
+        let atgm_arch = fra_cfg.units.iter().find(|u| u.role == UnitRole::AtgmTeam).unwrap().clone();
+        let mbt_fra = fra_cfg.units.iter().find(|u| u.role == UnitRole::MainBattleTank).unwrap().clone();
+
+        // Fortified leader turtle: 4 Challenger 2s + 1 Logistics truck on leader_z.
+        let mut spotted = Vec::new();
+        for i in 0..4 {
+            let id = w.spawn_unit_for_player(
+                &map,
+                PlatoonId(1),
+                PlayerId(0),
+                NationId::Britain,
+                chal.clone(),
+                format!("Chal-{i}"),
+                [leader_z[0] + (i as f32) * 18.0, leader_z[1] + 12.0],
+                0.0,
+            );
+            if let Some(u) = w.find_unit_mut(id) {
+                u.spotted_mask = 0xFF;
+            }
+            spotted.push(SpottedEnemy {
+                id,
+                pos: [leader_z[0] + (i as f32) * 18.0, leader_z[1] + 12.0],
+                role: UnitRole::MainBattleTank,
+                hp_frac: 1.0,
+                garrisoned: false,
+            });
+        }
+        let log_id = w.spawn_unit_for_player(
+            &map,
+            PlatoonId(1),
+            PlayerId(0),
+            NationId::Britain,
+            log_arch,
+            "LOG-1".to_string(),
+            [leader_z[0] + 10.0, leader_z[1] - 12.0],
+            0.0,
+        );
+        if let Some(u) = w.find_unit_mut(log_id) {
+            u.spotted_mask = 0xFF;
+        }
+        spotted.push(SpottedEnemy {
+            id: log_id,
+            pos: [leader_z[0] + 10.0, leader_z[1] - 12.0],
+            role: UnitRole::Logistics,
+            hp_frac: 1.0,
+            garrisoned: false,
+        });
+
+        // 1. Focus-fire & CAS cluster scoring prioritize enemy Logistics trucks + heavy tank clusters.
+        assert!(
+            matchup_target_score(UnitRole::MainBattleTank, UnitRole::Logistics, 1.0, 500.0)
+                > matchup_target_score(UnitRole::MainBattleTank, UnitRole::MainBattleTank, 1.0, 500.0),
+            "MBTs must prioritize enemy Logistics truck above healthy MBT"
+        );
+        assert!(
+            matchup_target_score(UnitRole::AtgmTeam, UnitRole::Logistics, 1.0, 500.0)
+                > matchup_target_score(UnitRole::AtgmTeam, UnitRole::MainBattleTank, 1.0, 500.0),
+            "ATGMs must prioritize enemy Logistics truck above healthy MBT"
+        );
+        let cluster = pick_high_value_ground_cluster(&spotted, &[]).expect("cluster");
+        assert!(dist_xz(cluster, leader_z) < 60.0);
+
+        // 2. Unhit spotted ATGM at its exact overwatch wing holds position / engages; hit ATGM evades!
+        let atgm_calm = w.spawn_unit_for_player(
+            &map,
+            PlatoonId(2),
+            PlayerId(2),
+            NationId::France,
+            atgm_arch.clone(),
+            "ATGM-Calm".to_string(),
+            leader_z,
+            0.0,
+        );
+        let calm_side = if atgm_calm.0 % 2 == 0 { 1.0 } else { -1.0 };
+        let calm_back = 550.0 + ((atgm_calm.0 % 4) as f32) * 85.0;
+        let calm_pos = [
+            leader_z[0] - axis[0] * calm_back + right[0] * calm_side * 220.0,
+            leader_z[1] - axis[1] * calm_back + right[1] * calm_side * 220.0,
+        ];
+        if let Some(u) = w.find_unit_mut(atgm_calm) {
+            u.pos[0] = calm_pos[0];
+            u.pos[2] = calm_pos[1];
+            u.spotted_by_enemy = 5.0;
+            u.spotted_mask = 0x01;
+            u.order = UnitOrder::Idle;
+        }
+        let atgm_hit = w.spawn_unit_for_player(
+            &map,
+            PlatoonId(2),
+            PlayerId(2),
+            NationId::France,
+            atgm_arch,
+            "ATGM-Hit".to_string(),
+            leader_z,
+            0.0,
+        );
+        let hit_side = if atgm_hit.0 % 2 == 0 { 1.0 } else { -1.0 };
+        let hit_back = 550.0 + ((atgm_hit.0 % 4) as f32) * 85.0;
+        let hit_pos = [
+            leader_z[0] - axis[0] * hit_back + right[0] * hit_side * 220.0,
+            leader_z[1] - axis[1] * hit_back + right[1] * hit_side * 220.0,
+        ];
+        if let Some(u) = w.find_unit_mut(atgm_hit) {
+            u.pos[0] = hit_pos[0];
+            u.pos[2] = hit_pos[1];
+            u.hit_flash = 0.3;
+            u.order = UnitOrder::Idle;
+        }
+
+        // 3. Flanker placed at its blob wing should push inward toward main_obj (leader_z) or engage cluster.
+        let flanker_id = w.spawn_unit_for_player(
+            &map,
+            PlatoonId(3),
+            PlayerId(2),
+            NationId::France,
+            mbt_fra,
+            "Lec-Flank".to_string(),
+            leader_z,
+            0.0,
+        );
+        let f_side = if flanker_id.0 % 2 == 0 { 1.0 } else { -1.0 };
+        let f_wing = [
+            (leader_z[0] + right[0] * f_side * 420.0 - axis[0] * 220.0).clamp(48.0, map.size_m - 48.0),
+            (leader_z[1] + right[1] * f_side * 420.0 - axis[1] * 220.0).clamp(48.0, map.size_m - 48.0),
+        ];
+        if let Some(u) = w.find_unit_mut(flanker_id) {
+            u.pos[0] = f_wing[0];
+            u.pos[2] = f_wing[1];
+        }
+
+        // Give P2 Tier 3 (max_unlocked_tier == 2) + doctrines + enough BP to call a multi-slot CAS airstrike!
+        w.sim_time_sec = 40.0;
+        w.players[2].tech.unlocked.push(TechUpgradeId::UnlockTier2);
+        w.players[2].tech.unlocked.push(TechUpgradeId::UnlockTier3);
+        w.players[2].tech.unlocked.push(TechUpgradeId::DoctrineArmorAps);
+        w.players[2].tech.unlocked.push(TechUpgradeId::DoctrinePrecisionArty);
+        w.players[2].tech.unlocked.push(TechUpgradeId::DoctrineReconDrone);
+        w.players[2].cp = 500.0;
+        w.players[2].drone_cooldown = 60.0; // drone on cooldown so AI chooses CAS airstrike immediately
+        w.players[2].last_ai_airstrike = -60.0;
+        w.players[2].last_ai_econ = -60.0;
+
+        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map);
+
+        let chosen = w.ai_brains[2].main_objective.expect("main objective");
+        assert!(
+            dist_xz(chosen, leader_z) < 10.0,
+            "Hardcore FFA AI must still attack fortified VP leader zone ({leader_z:?}), got {chosen:?}"
+        );
+        assert!(
+            !matches!(w.find_unit(atgm_calm).unwrap().order, UnitOrder::MoveTo { .. }),
+            "Unhit spotted ATGM at overwatch distance must NOT panic-flee (got {:?})",
+            w.find_unit(atgm_calm).unwrap().order
+        );
+        assert!(
+            matches!(w.find_unit(atgm_hit).unwrap().order, UnitOrder::MoveTo { .. }),
+            "Hit ATGM must evade to cover"
+        );
+        match w.find_unit(flanker_id).unwrap().order {
+            UnitOrder::AttackTarget { .. } => {}
+            UnitOrder::AttackMove { target, .. } => {
+                assert!(
+                    dist_xz(target, leader_z) < 80.0,
+                    "Flanker already at wing must push inward toward leader_z ({leader_z:?}), got {target:?}"
+                );
+            }
+            other => panic!(
+                "Flanker already at wing must push inward or engage cluster, got {other:?}"
+            ),
+        }
+        assert!(
+            w.units.iter().any(|u| u.alive && u.owner == PlayerId(2) && u.archetype.role.is_strike_aircraft() && u.airstrike_stage == 1),
+            "Multi-slot Hardcore AI must call off-map CAS airstrike against fortified leader cluster"
         );
     }
 }

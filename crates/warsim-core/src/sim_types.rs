@@ -316,10 +316,10 @@ impl AiDifficulty {
     pub fn retreat_hp_threshold(self) -> f32 {
         match self {
             Self::Easy => 0.25,
-            Self::Medium => 0.42,
-            Self::Hard => 0.50,
-            Self::Extreme => 0.54,
-            Self::Hardcore => 0.58,
+            Self::Medium => 0.38,
+            Self::Hard => 0.42,
+            Self::Extreme => 0.45,
+            Self::Hardcore => 0.46,
         }
     }
 
@@ -1043,6 +1043,8 @@ pub struct SimUnit {
     pub aim_timer: f32,
     pub recoil: f32,
     pub hit_flash: f32,
+    #[serde(default)]
+    pub combat_repair_delay: f32,
     pub alive: bool,
     pub wreck_smoke_timer: f32,
     pub garrisoned_building: Option<usize>,

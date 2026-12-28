@@ -687,6 +687,43 @@ fn ai_difficulty_color(diff: AiDifficulty) -> Color32 {
     }
 }
 
+fn hud_ai_difficulty_summary(sim: &SimHudView<'_>) -> Option<(String, Color32, String)> {
+    if sim.is_multiplayer && !sim.players.is_empty() {
+        let ais: Vec<_> = sim.players.iter().filter(|p| p.is_ai).collect();
+        if ais.is_empty() {
+            return None;
+        }
+        let first = ais[0].ai_difficulty;
+        if ais.iter().all(|p| p.ai_difficulty == first) {
+            Some((
+                format!("KI: {}", first.label_de()),
+                ai_difficulty_color(first),
+                first.desc_de().to_string(),
+            ))
+        } else {
+            let tip = ais
+                .iter()
+                .map(|p| {
+                    format!(
+                        "{} ({}): {}",
+                        p.name,
+                        p.nation.short_code(),
+                        p.ai_difficulty.label_de()
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            Some(("KI: Gemischt".to_string(), BRASS_BRIGHT, tip))
+        }
+    } else {
+        Some((
+            format!("KI: {}", sim.ai_difficulty.label_de()),
+            ai_difficulty_color(sim.ai_difficulty),
+            sim.ai_difficulty.desc_de().to_string(),
+        ))
+    }
+}
+
 fn zone_short_label(name: &str) -> &str {
     if name.contains("Markt") {
         "Markt"
@@ -6848,14 +6885,15 @@ fn draw_combat_log_panel(
                             .strong()
                             .color(BRASS_BRIGHT),
                     );
-                    let dcol = ai_difficulty_color(sim.ai_difficulty);
-                    ui.label(
-                        RichText::new(format!("KI: {}", sim.ai_difficulty.label_de()))
-                            .font(FontId::monospace(8.8))
-                            .strong()
-                            .color(dcol),
-                    )
-                    .on_hover_text(sim.ai_difficulty.desc_de());
+                    if let Some((lbl, dcol, tip)) = hud_ai_difficulty_summary(sim) {
+                        ui.label(
+                            RichText::new(lbl)
+                                .font(FontId::monospace(8.8))
+                                .strong()
+                                .color(dcol),
+                        )
+                        .on_hover_text(tip);
+                    }
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let pass_btn = egui::Button::new(
                             RichText::new("Pass")
@@ -8651,10 +8689,21 @@ pub fn build_after_action(
     };
 
     if sim.is_multiplayer && !sim.players.is_empty() {
-        let win_sub = match &sim.outcome {
-            BattleOutcome::TeamVictory { label, .. } => format!("Sieger: {label}"),
-            BattleOutcome::Draw => "Unentschieden".to_string(),
+        let base_sub = match &sim.outcome {
+            BattleOutcome::TeamVictory { label, .. } => format!(
+                "Sieger: {label}  •  Dauer: {}",
+                format_clock(sim.sim_time_sec)
+            ),
+            BattleOutcome::Draw => format!(
+                "Unentschieden  •  Dauer: {}",
+                format_clock(sim.sim_time_sec)
+            ),
             _ => format!("Gefechtsdauer: {}", format_clock(sim.sim_time_sec)),
+        };
+        let win_sub = if let Some((ki_lbl, _, _)) = hud_ai_difficulty_summary(sim) {
+            format!("{base_sub}  •  {ki_lbl}")
+        } else {
+            base_sub
         };
         egui::Area::new(Id::unique("warsim_after_action"))
             .order(Order::Foreground)

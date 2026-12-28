@@ -4173,6 +4173,22 @@ impl SimWorld {
         xz: [f32; 2],
         yaw: f32,
     ) -> UnitId {
+        let owner = self.owner_for_nation(nation);
+        self.spawn_unit_internal(map, platoon_id, owner, nation, archetype, callsign, xz, yaw)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn spawn_unit_internal(
+        &mut self,
+        map: &MapData,
+        platoon_id: PlatoonId,
+        owner: PlayerId,
+        nation: NationId,
+        archetype: UnitArchetype,
+        callsign: String,
+        xz: [f32; 2],
+        yaw: f32,
+    ) -> UnitId {
         let id = self.alloc_unit_id();
         let altitude_m = if archetype.role.is_helicopter() {
             if archetype.cruise_altitude_m > 0.0 {
@@ -4199,7 +4215,7 @@ impl SimWorld {
             0
         };
         let supply_remaining = archetype.supply_capacity;
-        let aps_charges = if self.tech_for(nation).has_aps()
+        let aps_charges = if self.tech_for_player(owner, nation).has_aps()
             && matches!(
                 archetype.role,
                 UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle
@@ -4216,8 +4232,8 @@ impl SimWorld {
         } else {
             0u8
         };
-        let mine_bonus = if (self.tech_for(nation).has_ambush_camo()
-            || self.tech_for(nation).has_field_engineers())
+        let mine_bonus = if (self.tech_for_player(owner, nation).has_ambush_camo()
+            || self.tech_for_player(owner, nation).has_field_engineers())
             && matches!(
                 archetype.role,
                 UnitRole::LineInfantry | UnitRole::Recon | UnitRole::Logistics
@@ -4236,7 +4252,7 @@ impl SimWorld {
             id,
             platoon_id,
             nation,
-            owner: self.owner_for_nation(nation),
+            owner,
             callsign,
             pos: [xz[0], y, xz[1]],
             vel: [0.0; 3],
@@ -4254,6 +4270,7 @@ impl SimWorld {
             aim_timer: 0.0,
             recoil: 0.0,
             hit_flash: 0.0,
+            combat_repair_delay: 0.0,
             alive: true,
             wreck_smoke_timer: 0.0,
             garrisoned_building: None,
@@ -4564,7 +4581,7 @@ impl SimWorld {
     }
 
     fn max_smoke_for(&self, u: &SimUnit) -> u8 {
-        let bonus = if self.tech_for(u.nation).has_aps()
+        let bonus = if self.tech_for_player(u.owner, u.nation).has_aps()
             && !u.archetype.role.is_infantry()
             && !u.archetype.role.is_air()
             && !u.archetype.role.is_logistics()
@@ -5987,6 +6004,18 @@ impl SimWorld {
         archetype_id: &str,
         target_xz: [f32; 2],
     ) -> bool {
+        let owner = self.owner_for_nation(nation);
+        self.call_airstrike_for_player(map, owner, nation, archetype_id, target_xz)
+    }
+
+    pub fn call_airstrike_for_player(
+        &mut self,
+        map: &MapData,
+        owner: PlayerId,
+        nation: NationId,
+        archetype_id: &str,
+        target_xz: [f32; 2],
+    ) -> bool {
         let Some(arch) = self
             .nation_cfg(nation)
             .units
@@ -5996,7 +6025,30 @@ impl SimWorld {
             return false;
         };
 
-        if self.mission_mode.uses_live_economy() {
+        if self.is_multiplayer {
+            if self.uses_live_economy {
+                let cost = arch.cost_cp as f32;
+                let Some(ps) = self.player_state(owner) else {
+                    return false;
+                };
+                if ps.tech.max_unlocked_tier() < arch.tech_tier || ps.cp < cost {
+                    return false;
+                }
+                if let Some(pm) = self.player_state_mut(owner) {
+                    pm.cp -= cost;
+                }
+            } else {
+                let Some(ps) = self.player_state(owner) else {
+                    return false;
+                };
+                if ps.airstrike_charges == 0 {
+                    return false;
+                }
+                if let Some(pm) = self.player_state_mut(owner) {
+                    pm.airstrike_charges -= 1;
+                }
+            }
+        } else if self.mission_mode.uses_live_economy() {
             if self.tech_for(nation).max_unlocked_tier() < arch.tech_tier {
                 return false;
             }
@@ -6012,7 +6064,14 @@ impl SimWorld {
             *self.airstrike_charges_mut(nation) -= 1;
         }
 
-        let (runway_start, runway_end) = if let Some(hb) = self.homebase_for(nation) {
+        let hb_opt = if self.is_multiplayer {
+            self.player_state(owner)
+                .map(|p| &p.homebase)
+                .or_else(|| self.homebase_for(nation))
+        } else {
+            self.homebase_for(nation)
+        };
+        let (runway_start, runway_end) = if let Some(hb) = hb_opt {
             (hb.runway_start, hb.runway_end)
         } else if self.side_idx(nation) == 0 {
             ([40.0, map.size_m * 0.5], [320.0, map.size_m * 0.5])
@@ -6035,18 +6094,21 @@ impl SimWorld {
             NationId::France => "Armée de l'Air",
             NationId::Britain => "Royal Air Force",
         };
-        let pid = if let Some(p) = self
-            .platoons
-            .iter()
-            .find(|p| p.nation == nation && p.name == platoon_name)
-        {
+        let pid = if let Some(p) = self.platoons.iter().find(|p| {
+            let same_owner = if self.is_multiplayer {
+                p.owner == owner
+            } else {
+                p.nation == nation
+            };
+            same_owner && p.name == platoon_name
+        }) {
             p.id
         } else {
             let new_pid = self.alloc_platoon_id();
             self.platoons.push(Platoon {
                 id: new_pid,
                 nation,
-                owner: self.owner_for_nation(nation),
+                owner,
                 name: platoon_name.to_string(),
                 role_summary: "CAS-Luftunterstützung".to_string(),
                 unit_ids: Vec::new(),
@@ -6055,15 +6117,28 @@ impl SimWorld {
         };
 
         let callsign = format_callsign(nation, arch.role, self.next_unit_id as usize);
-        let uid = self.spawn_unit(
-            map,
-            pid,
-            nation,
-            arch,
-            callsign.clone(),
-            runway_start,
-            yaw,
-        );
+        let uid = if self.is_multiplayer {
+            self.spawn_unit_for_player(
+                map,
+                pid,
+                owner,
+                nation,
+                arch,
+                callsign.clone(),
+                runway_start,
+                yaw,
+            )
+        } else {
+            self.spawn_unit(
+                map,
+                pid,
+                nation,
+                arch,
+                callsign.clone(),
+                runway_start,
+                yaw,
+            )
+        };
         if let Some(u) = self.find_unit_mut(uid) {
             u.altitude_m = 0.0;
             u.pos[1] = sample_walkable_y(map, runway_start[0], runway_start[1]);
@@ -7036,8 +7111,8 @@ impl SimWorld {
         let dt_tick = SUPPLY_INTERVAL_SEC;
         let count = self.units.len();
 
-        // Collect active logistics trucks (idx, owner, pos, supply_remaining, mult, is_eng).
-        let mut trucks: Vec<(usize, PlayerId, [f32; 2], f32, f32, bool)> = Vec::new();
+        // Collect active logistics trucks (idx, owner, pos, supply_remaining, mult, is_eng, under_fire).
+        let mut trucks: Vec<(usize, PlayerId, [f32; 2], f32, f32, bool, bool)> = Vec::new();
         for i in 0..count {
             let u = &self.units[i];
             if u.alive
@@ -7048,6 +7123,7 @@ impl SimWorld {
                 let tech = self.tech_for_player(u.owner, u.nation);
                 let mult = tech.supply_mult();
                 let is_eng = tech.has_field_engineers();
+                let under_fire = u.combat_repair_delay > 0.0;
                 trucks.push((
                     i,
                     u.owner,
@@ -7055,11 +7131,12 @@ impl SimWorld {
                     u.supply_remaining,
                     mult,
                     is_eng,
+                    under_fire,
                 ));
             }
         }
 
-        for (ti, t_owner, t_xz, mut supply_left, mult, is_eng) in trucks {
+        for (ti, t_owner, t_xz, mut supply_left, mult, is_eng, truck_under_fire) in trucks {
             let radius = if is_eng { 95.0 } else { 52.0 };
             let hp_step = 3.5 * mult * dt_tick;
             let fuel_step = 35.0 * mult * dt_tick;
@@ -7084,8 +7161,12 @@ impl SimWorld {
                     continue;
                 }
 
-                // Repair HP (+3.5 HP/s * tech.supply_mult).
-                if u.hp < u.max_hp && supply_left > 0.0 {
+                // Repair HP (+3.5 HP/s * tech.supply_mult) only when out of combat (prevents immortal tank+LOG turtling).
+                if !truck_under_fire
+                    && u.combat_repair_delay <= 0.0
+                    && u.hp < u.max_hp
+                    && supply_left > 0.0
+                {
                     let need = u.max_hp - u.hp;
                     let give = need.min(hp_step).min(supply_left / 0.6);
                     if give > 0.0 {
@@ -7137,9 +7218,11 @@ impl SimWorld {
                     u.bridge_kits = 1;
                     supply_left = (supply_left - 400.0).max(0.0);
                 }
-                // Field Engineers refill APS charges & mine kits!
+                // Field Engineers refill APS charges (only out of combat) & mine kits!
                 if is_eng {
-                    if has_aps_doctrine
+                    if !truck_under_fire
+                        && u.combat_repair_delay <= 0.0
+                        && has_aps_doctrine
                         && matches!(
                             u.archetype.role,
                             UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle
@@ -7170,11 +7253,18 @@ impl SimWorld {
             if !is_heli {
                 continue;
             }
+            let u_owner = self.units[ui].owner;
             let nation = self.units[ui].nation;
-            let hp_xz = self.helipad_for(map, nation);
+            let hp_xz = if self.is_multiplayer {
+                self.player_state(u_owner)
+                    .map(|p| p.homebase.helipad)
+                    .unwrap_or_else(|| self.helipad_for(map, nation))
+            } else {
+                self.helipad_for(map, nation)
+            };
             let d = dist_xz([self.units[ui].pos[0], self.units[ui].pos[2]], hp_xz);
             if d <= 42.0 {
-                let mult = self.tech_for(nation).supply_mult();
+                let mult = self.tech_for_player(u_owner, nation).supply_mult();
                 let u = &mut self.units[ui];
                 u.hp = (u.hp + 6.0 * mult * dt_tick).min(u.max_hp);
                 u.fuel = (u.fuel + 80.0 * mult * dt_tick).min(u.archetype.fuel_capacity);
@@ -7274,17 +7364,19 @@ impl SimWorld {
             if self.drones[di].remaining_sec <= 0.0 || self.drones[di].hp <= 0.0 {
                 continue;
             }
+            let d_owner = self.drones[di].owner;
             let d_nation = self.drones[di].nation;
             let d_pos = self.drones[di].pos;
             for ui in 0..unit_count {
                 if self.drones[di].hp <= 0.0 {
                     break;
                 }
-                let (alive, embarked, u_nation, can_aa, is_dedicated_aa, ammo, fire_rule, u_pos, u_turret, u_turret_rate, u_reload_base, u_reload, morale_st, u_id) = {
+                let (alive, embarked, u_owner, u_nation, can_aa, is_dedicated_aa, ammo, fire_rule, u_pos, u_turret, u_turret_rate, u_reload_base, u_reload, morale_st, u_id) = {
                     let u = &self.units[ui];
                     (
                         u.alive,
                         u.is_embarked(),
+                        u.owner,
                         u.nation,
                         u.archetype.can_target_air,
                         u.archetype.role == UnitRole::AirDefense,
@@ -7301,15 +7393,15 @@ impl SimWorld {
                 };
                 if !alive
                     || embarked
-                    || u_nation == d_nation
+                    || !self.are_enemies(u_owner, d_owner)
                     || !can_aa
                     || ammo == 0
                     || fire_rule == FireRule::HoldFire
                 {
                     continue;
                 }
-                let aa_mult = self.tech_for(u_nation).aa_mult();
-                let has_aa_net = self.tech_for(u_nation).has_aa_net();
+                let aa_mult = self.tech_for_player(u_owner, u_nation).aa_mult();
+                let has_aa_net = self.tech_for_player(u_owner, u_nation).has_aa_net();
                 let max_r = if self.units[ui].archetype.role.is_interceptor() {
                     2600.0
                 } else if is_dedicated_aa {
@@ -7331,7 +7423,7 @@ impl SimWorld {
                 if u_reload > 0.0 || angle_diff(new_turret, aim_yaw).abs() > 0.25 {
                     continue;
                 }
-                let reload_mult = morale_reload_mult(morale_st) * self.tech_for(u_nation).reload_mult();
+                let reload_mult = morale_reload_mult(morale_st) * self.tech_for_player(u_owner, u_nation).reload_mult();
                 {
                     let u = &mut self.units[ui];
                     u.reload_timer = u_reload_base * reload_mult;
@@ -7530,6 +7622,7 @@ impl SimWorld {
                 u.hp = (u.hp - 48.0).max(0.0);
                 u.morale = (u.morale - 55.0).max(0.0);
                 u.hit_flash = 0.45;
+                u.combat_repair_delay = 8.0;
                 u.mine_slow_timer = 5.0;
                 (u.nation, u.callsign.clone())
             };
@@ -7637,6 +7730,7 @@ impl SimWorld {
                 u.hp = (u.hp - u.max_hp * 0.35).max(5.0);
                 u.morale = 28.0;
                 u.hit_flash = 0.5;
+                u.combat_repair_delay = 8.0;
                 u.order = UnitOrder::Idle;
                 u.waypoints.clear();
             }
@@ -7662,6 +7756,7 @@ impl SimWorld {
             u.auto_smoke_cooldown = (u.auto_smoke_cooldown - dt).max(0.0);
             u.mine_slow_timer = (u.mine_slow_timer - dt).max(0.0);
             u.repath_cooldown = (u.repath_cooldown - dt).max(0.0);
+            u.combat_repair_delay = (u.combat_repair_delay - dt).max(0.0);
 
             let prev_p = u.spotted_by_player;
             let prev_e = u.spotted_by_enemy;
@@ -9002,7 +9097,15 @@ impl SimWorld {
                             pending_bombs.push((i, [tx, ty, tz]));
                         }
                         if self.units[i].ammo == 0 {
-                            let egress = if let Some(hb) = self.homebase_for(nation) {
+                            let u_owner = self.units[i].owner;
+                            let hb_opt = if self.is_multiplayer {
+                                self.player_state(u_owner)
+                                    .map(|p| &p.homebase)
+                                    .or_else(|| self.homebase_for(nation))
+                            } else {
+                                self.homebase_for(nation)
+                            };
+                            let egress = if let Some(hb) = hb_opt {
                                 let rx = hb.runway_start[0] - hb.runway_end[0];
                                 let rz = hb.runway_start[1] - hb.runway_end[1];
                                 let l = (rx * rx + rz * rz).sqrt().max(1.0);
@@ -9933,10 +10036,11 @@ impl SimWorld {
 
             let order = self.units[i].order;
             let my_pos = self.units[i].pos;
+            let my_owner = self.units[i].owner;
             let my_nation = self.units[i].nation;
             let my_arch = self.units[i].archetype.clone();
             let turret_rate = my_arch.turret_rate_deg_s.to_radians();
-            let tech_reload = self.tech_for(my_nation).reload_mult();
+            let tech_reload = self.tech_for_player(my_owner, my_nation).reload_mult();
 
             // Explicit FirePosition order (typically artillery smoke/HE).
             if let UnitOrder::FirePosition { target, smoke } = order {
@@ -9965,26 +10069,63 @@ impl SimWorld {
                     self.units[i].firing_reveal_timer = 4.0;
                     let tgt_y = sample_walkable_y(map, target[0], target[1]);
                     if kind == ProjectileKind::ArtilleryHe {
-                        let opp = self.enemy_nation_of(my_nation);
-                        if self.tech_for(opp).has_precision_arty() {
-                            self.counter_battery_pings.push(CounterBatteryPing {
-                                pos: [my_pos[0], my_pos[1] + 4.0, my_pos[2]],
-                                nation: my_nation,
-                                owner: self.units[i].owner,
-                                timer: 16.0,
-                            });
-                            if my_nation == player_nation {
-                                self.units[i].spotted_by_enemy =
-                                    self.units[i].spotted_by_enemy.max(3.5);
-                            } else {
-                                self.units[i].spotted_by_player =
-                                    self.units[i].spotted_by_player.max(3.5);
+                        if self.is_multiplayer {
+                            let shooter_team = self.player_team(my_owner);
+                            let local_team = self.player_team(self.local_player_id);
+                            let mut detecting_teams: Vec<u8> = Vec::new();
+                            let mut first_detect_nation: Option<NationId> = None;
+                            for p in &self.players {
+                                if p.team != shooter_team && p.tech.has_precision_arty() {
+                                    if !detecting_teams.contains(&p.team) {
+                                        detecting_teams.push(p.team);
+                                    }
+                                    if first_detect_nation.is_none() {
+                                        first_detect_nation = Some(p.nation);
+                                    }
+                                }
                             }
-                            self.log_event(
-                                Some(opp),
-                                "COBRA Gegenbatterie-Radar: Feindliche Artillerie geortet!"
-                                    .to_string(),
-                            );
+                            if !detecting_teams.is_empty() {
+                                self.counter_battery_pings.push(CounterBatteryPing {
+                                    pos: [my_pos[0], my_pos[1] + 4.0, my_pos[2]],
+                                    nation: my_nation,
+                                    owner: my_owner,
+                                    timer: 16.0,
+                                });
+                                for &et in &detecting_teams {
+                                    self.units[i].spotted_mask |= 1u8 << (et & 7);
+                                }
+                                if detecting_teams.contains(&local_team) {
+                                    self.units[i].spotted_by_player =
+                                        self.units[i].spotted_by_player.max(3.5);
+                                }
+                                self.log_event(
+                                    first_detect_nation,
+                                    "COBRA Gegenbatterie-Radar: Feindliche Artillerie geortet!"
+                                        .to_string(),
+                                );
+                            }
+                        } else {
+                            let opp = self.enemy_nation_of(my_nation);
+                            if self.tech_for(opp).has_precision_arty() {
+                                self.counter_battery_pings.push(CounterBatteryPing {
+                                    pos: [my_pos[0], my_pos[1] + 4.0, my_pos[2]],
+                                    nation: my_nation,
+                                    owner: self.units[i].owner,
+                                    timer: 16.0,
+                                });
+                                if my_nation == player_nation {
+                                    self.units[i].spotted_by_enemy =
+                                        self.units[i].spotted_by_enemy.max(3.5);
+                                } else {
+                                    self.units[i].spotted_by_player =
+                                        self.units[i].spotted_by_player.max(3.5);
+                                }
+                                self.log_event(
+                                    Some(opp),
+                                    "COBRA Gegenbatterie-Radar: Feindliche Artillerie geortet!"
+                                        .to_string(),
+                                );
+                            }
                         }
                     }
                     pending_shots.push(PendingShot {
@@ -10105,7 +10246,7 @@ impl SimWorld {
             let d = dist_xz_3d(my_pos, t_pos);
             let reload_mult = morale_reload_mult(morale_state) * tech_reload;
             let aa_mult = if t_is_air {
-                self.tech_for(my_nation).aa_mult()
+                self.tech_for_player(my_owner, my_nation).aa_mult()
             } else {
                 1.0
             };
@@ -10132,7 +10273,7 @@ impl SimWorld {
                 self.units[i].atgm_ammo -= 1;
                 let sam_cd = if is_int {
                     3.2
-                } else if is_sam && self.tech_for(my_nation).has_aa_net() {
+                } else if is_sam && self.tech_for_player(my_owner, my_nation).has_aa_net() {
                     3.6
                 } else if is_sam {
                     5.0
@@ -10235,7 +10376,7 @@ impl SimWorld {
             && is_on_any_bridge_deck(map, &self.temp_bridges, s.pos[0], s.pos[2]).is_none()
             && map.sample_height(s.pos[0], s.pos[2]) < map.water_level - 0.1;
         let aa_mult = if t_is_air {
-            self.tech_for(my_nation).aa_mult()
+            self.tech_for_player(s.owner, my_nation).aa_mult()
         } else {
             1.0
         };
@@ -10293,8 +10434,9 @@ impl SimWorld {
     fn spawn_projectile(&mut self, shot: PendingShot, map: &MapData) {
         let s = &self.units[shot.shooter_idx];
         let shooter_id = s.id;
+        let shooter_owner = s.owner;
         let shooter_nation = s.nation;
-        let tech_pen = self.tech_for(shooter_nation).pen_mult();
+        let tech_pen = self.tech_for_player(shooter_owner, shooter_nation).pen_mult();
         let arch = &s.archetype;
         let barrel_h = if arch.role.is_infantry() {
             1.35
@@ -10509,7 +10651,7 @@ impl SimWorld {
                     arch.suppression_power,
                 )
             };
-        let has_ambush_camo = self.tech_for(shooter_nation).has_ambush_camo();
+        let has_ambush_camo = self.tech_for_player(shooter_owner, shooter_nation).has_ambush_camo();
         let ambush_pen_mult = if shot.ambush_bonus {
             if has_ambush_camo { 1.35 } else { 1.15 }
         } else {
@@ -10634,7 +10776,7 @@ impl SimWorld {
                 for (ui, u) in self.units.iter().enumerate() {
                     if !u.alive
                         || u.is_embarked()
-                        || u.nation == p.nation
+                        || !self.are_enemies(p.owner, u.owner)
                         || u.aps_charges == 0
                         || u.aps_cooldown > 0.0
                     {
@@ -10662,7 +10804,7 @@ impl SimWorld {
             }
 
             // Check direct unit intersection along segment [prev_pos, pos] (with AaTracer proximity airburst!).
-            let shooter_aa_net = self.tech_for(p.nation).has_aa_net();
+            let shooter_aa_net = self.tech_for_player(p.owner, p.nation).has_aa_net();
             let mut hit_unit: Option<(UnitId, f32, [f32; 3])> = None;
             if p.kind != ProjectileKind::ArtillerySmoke {
                 for u in &self.units {
@@ -10841,7 +10983,9 @@ impl SimWorld {
                     let to_shooter = [-proj.vel[0], -proj.vel[2]];
                     let arc = armor_arc(self.units[ti].hull_yaw, to_shooter, is_top_attack);
                     let armor = self.units[ti].archetype.armor;
-                    let armor_mult = self.tech_for(self.units[ti].nation).armor_mult();
+                    let armor_mult = self
+                        .tech_for_player(self.units[ti].owner, self.units[ti].nation)
+                        .armor_mult();
                     let steep_dive = proj.kind == ProjectileKind::Atgm
                         && proj.vel[1] < -12.0
                         && (-proj.vel[1]) > (proj.vel[0].hypot(proj.vel[2]) * 0.12);
@@ -10900,7 +11044,7 @@ impl SimWorld {
 
                     let airburst_mult = if proj.kind == ProjectileKind::AaTracer
                         && self.units[ti].archetype.role.is_air()
-                        && self.tech_for(proj.nation).has_aa_net()
+                        && self.tech_for_player(proj.owner, proj.nation).has_aa_net()
                     {
                         1.20
                     } else {
@@ -10912,6 +11056,7 @@ impl SimWorld {
                         u.hp = (u.hp - final_dmg).max(0.0);
                         u.morale = (u.morale - supp * gar_sup_mult).max(0.0);
                         u.hit_flash = 0.35;
+                        u.combat_repair_delay = 8.0;
                         let trigger = u.alive
                             && u.hp > 0.0
                             && u.hp_frac() < 0.40
@@ -10922,9 +11067,13 @@ impl SimWorld {
                         if trigger {
                             u.auto_smoke_cooldown = 25.0;
                         }
-                        (u.id, (trigger, u.nation))
+                        (u.id, (trigger, u.owner, u.nation))
                     };
-                    if auto_smoke_check.0 && self.tech_for(auto_smoke_check.1).has_aps() {
+                    if auto_smoke_check.0
+                        && self
+                            .tech_for_player(auto_smoke_check.1, auto_smoke_check.2)
+                            .has_aps()
+                    {
                         self.issue_pop_smoke(&[auto_smoke_id]);
                     }
 
@@ -11026,6 +11175,9 @@ impl SimWorld {
                 if dmg > 0.5 || sup > 2.0 {
                     u.hit_flash = u.hit_flash.max(0.28);
                 }
+                if dmg > 0.5 {
+                    u.combat_repair_delay = 8.0;
+                }
                 if u.hp <= 0.0 && !killed_units.iter().any(|&(ki, _, _)| ki == ti) {
                     killed_units.push((ti, u.id, u.nation));
                 }
@@ -11037,7 +11189,7 @@ impl SimWorld {
                 ProjectileKind::ArtilleryHe | ProjectileKind::BombCluster
             ) {
                 let arty_b_mult = if proj.kind == ProjectileKind::ArtilleryHe
-                    && self.tech_for(proj.nation).has_precision_arty()
+                    && self.tech_for_player(proj.owner, proj.nation).has_precision_arty()
                 {
                     1.5
                 } else {
@@ -11064,7 +11216,7 @@ impl SimWorld {
 
             // SMArt-155 / Krasnopol top-attack submunition bonus strike on nearest spotted armored target within 28m!
             if proj.kind == ProjectileKind::ArtilleryHe
-                && self.tech_for(proj.nation).has_precision_arty()
+                && self.tech_for_player(proj.owner, proj.nation).has_precision_arty()
             {
                 let mut best_armored: Option<(usize, f32)> = None;
                 for (ti, u) in self.units.iter().enumerate() {
@@ -11076,7 +11228,11 @@ impl SimWorld {
                         continue;
                     }
                     let d = dist_xz([u.pos[0], u.pos[2]], [hit_pos[0], hit_pos[2]]);
-                    let can_lock = u.is_spotted_for(proj.nation, self.player_nation) || d <= 16.0;
+                    let can_lock = (if self.is_multiplayer {
+                        self.is_unit_visible_to(u, proj.owner)
+                    } else {
+                        u.is_spotted_for(proj.nation, self.player_nation)
+                    }) || d <= 16.0;
                     if d <= 28.0 && can_lock && best_armored.map_or(true, |(_, bd)| d < bd) {
                         best_armored = Some((ti, d));
                     }
@@ -11086,6 +11242,7 @@ impl SimWorld {
                     self.units[ti].hp = (self.units[ti].hp - 20.0).max(0.0);
                     self.units[ti].morale = (self.units[ti].morale - 20.0).max(0.0);
                     self.units[ti].hit_flash = 0.45;
+                    self.units[ti].combat_repair_delay = 8.0;
                     self.explosions.push(ExplosionEvent {
                         pos: [upos[0], upos[1] + 2.8, upos[2]],
                         radius_m: 5.5,
@@ -11939,11 +12096,7 @@ impl SimWorld {
         xz: [f32; 2],
         yaw: f32,
     ) -> UnitId {
-        let id = self.spawn_unit(map, platoon_id, nation, archetype, callsign, xz, yaw);
-        if let Some(u) = self.find_unit_mut(id) {
-            u.owner = owner;
-        }
-        id
+        self.spawn_unit_internal(map, platoon_id, owner, nation, archetype, callsign, xz, yaw)
     }
 
     /// Creates a full 2–4 player host-authoritative multiplayer world (Teams or FFA).
@@ -12137,6 +12290,11 @@ impl SimWorld {
                 last_ai_airstrike: -60.0,
                 last_ai_econ: -60.0,
             });
+        }
+
+        // Keep world.ai_difficulty synced with active AI slots for legacy HUD/report views.
+        if let Some(first_ai) = world.players.iter().find(|p| p.is_ai) {
+            world.ai_difficulty = first_ai.ai_difficulty;
         }
 
         // Fair capture zones centered around centroid of all active player anchors.
@@ -12536,7 +12694,7 @@ impl SimWorld {
                 archetype_id,
                 target_xz,
             } => {
-                let _ = self.call_airstrike(map, sender_nation, archetype_id, *target_xz);
+                let _ = self.call_airstrike_for_player(map, sender, sender_nation, archetype_id, *target_xz);
             }
             PlayerCommand::CallReconDrone { target_xz } => {
                 if !self.is_multiplayer {
@@ -12863,6 +13021,7 @@ impl SimWorld {
                 aim_timer: 0.0,
                 recoil: nu.recoil,
                 hit_flash: nu.hit_flash,
+                combat_repair_delay: 0.0,
                 alive: nu.alive,
                 wreck_smoke_timer: nu.wreck_smoke_timer,
                 garrisoned_building: nu.garrisoned_building,
@@ -16402,5 +16561,172 @@ mod tests {
         let inc_fra = sp.cp_income_for(NationId::France);
         let inc_chn = sp.cp_income_for(NationId::China);
         assert!((inc_fra - inc_chn).abs() < 0.01);
+    }
+
+    #[test]
+    fn logistics_combat_repair_pauses_under_fire_and_resumes_out_of_combat() {
+        let (deu, rus) = load_test_nations();
+        let map = MapData::flat(19, 1200.0, 65, 128, 10.0);
+        let grid = BuildingGrid::build(&map);
+        let mut w = SimWorld::empty(&map, NationId::Germany, deu, rus, 309, false, false);
+
+        let leo_arch = find_archetype(&w.deu_cfg, UnitRole::MainBattleTank);
+        let log_arch = find_archetype(&w.deu_cfg, UnitRole::Logistics);
+        let tank_id = w.spawn_unit(
+            &map,
+            PlatoonId(1),
+            NationId::Germany,
+            leo_arch,
+            "Leo-C1".to_string(),
+            [500.0, 500.0],
+            0.0,
+        );
+        let _truck_id = w.spawn_unit(
+            &map,
+            PlatoonId(1),
+            NationId::Germany,
+            log_arch,
+            "KAT1-C1".to_string(),
+            [520.0, 500.0],
+            0.0,
+        );
+        {
+            let t = w.find_unit_mut(tank_id).unwrap();
+            t.hp = 50.0;
+            t.ammo = 10;
+            t.combat_repair_delay = 8.0;
+        }
+        // During first 2.0 s under recent fire: HP must NOT repair, ammo still resupplies.
+        for _ in 0..40 {
+            w.step(0.05, &map, &grid);
+        }
+        let t_mid = w.find_unit(tank_id).unwrap();
+        assert!(
+            (t_mid.hp - 50.0).abs() < 0.01,
+            "tank under recent fire must not be repaired mid-combat, hp={}",
+            t_mid.hp
+        );
+        assert!(
+            t_mid.ammo > 10,
+            "ammo resupply should still work while repair is paused, ammo={}",
+            t_mid.ammo
+        );
+
+        // Wait past the 8 s combat delay (another 8.0 s) and verify HP repair resumes.
+        for _ in 0..160 {
+            w.step(0.05, &map, &grid);
+        }
+        let t_after = w.find_unit(tank_id).unwrap();
+        assert!(
+            t_after.hp > 52.0,
+            "tank should resume repairs once out of combat, hp={}",
+            t_after.hp
+        );
+    }
+
+    #[test]
+    fn multiplayer_tech_and_airstrike_use_per_player_state() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = NationCatalog::load_from_dir(&base).expect("5 nations");
+        let map = MapData::flat(711, 4096.0, 65, 128, 10.0);
+
+        let rules = MatchRules {
+            scale: BattleScale::Small,
+            mission_mode: MissionMode::Conquest,
+            enable_bp_economy: true,
+            ..Default::default()
+        };
+        let mut s0 = PlayerSlotConfig::empty(PlayerId(0), NationId::Britain, 0);
+        s0.active = true;
+        s0.is_ai = false;
+        let mut s1 = PlayerSlotConfig::empty(PlayerId(1), NationId::Germany, 1);
+        s1.active = true;
+        s1.is_ai = true;
+        s1.ai_difficulty = AiDifficulty::Hardcore;
+        let mut s2 = PlayerSlotConfig::empty(PlayerId(2), NationId::Russia, 2);
+        s2.active = true;
+        s2.is_ai = true;
+        s2.ai_difficulty = AiDifficulty::Hardcore;
+
+        let mut w = SimWorld::new_multiplayer_battle_full(&map, PlayerId(0), nations.clone(), rules, &[s0, s1, s2]);
+        assert_eq!(
+            w.ai_difficulty,
+            AiDifficulty::Hardcore,
+            "world.ai_difficulty must reflect active AI slots in multi-slot matches"
+        );
+
+        // Give ONLY P1 Tier 3 (max_unlocked_tier == 2) + PrecisionArty; legacy tech_deu/tech_rus remain completely empty!
+        assert!(w.tech_deu.unlocked.is_empty() && w.tech_rus.unlocked.is_empty());
+        w.players[1].tech.unlocked.push(TechUpgradeId::UnlockTier2);
+        w.players[1].tech.unlocked.push(TechUpgradeId::UnlockTier3);
+        w.players[1].tech.unlocked.push(TechUpgradeId::DoctrinePrecisionArty);
+        w.players[1].cp = 500.0;
+
+        let jet_id = nations
+            .get(NationId::Germany)
+            .units
+            .iter()
+            .find(|a| a.role.is_strike_aircraft())
+            .unwrap()
+            .id
+            .clone();
+        assert!(
+            w.call_airstrike_for_player(&map, PlayerId(1), NationId::Germany, &jet_id, [2048.0, 2048.0]),
+            "P1 with Tier 2 and BP must be able to call multi-slot airstrike"
+        );
+        assert!(w.players[1].cp < 500.0, "P1 BP must be deducted");
+        assert!(
+            w.units.iter().any(|u| u.alive && u.owner == PlayerId(1) && u.archetype.role.is_strike_aircraft() && u.airstrike_stage == 1),
+            "spawned strike aircraft must belong to PlayerId(1)"
+        );
+
+        // Verify P1's PrecisionArty SMArt-155 top-attack bonus triggers on an enemy spotted tank!
+        let chal = nations
+            .get(NationId::Britain)
+            .units
+            .iter()
+            .find(|a| a.role == UnitRole::MainBattleTank)
+            .unwrap()
+            .clone();
+        let target_id = w.spawn_unit_for_player(
+            &map,
+            PlatoonId(99),
+            PlayerId(0),
+            NationId::Britain,
+            chal,
+            "Chal-T".to_string(),
+            [2000.0, 2000.0],
+            0.0,
+        );
+        if let Some(t) = w.find_unit_mut(target_id) {
+            t.spotted_mask = 0xFF;
+            t.hp = 115.0;
+        }
+        let proj = Projectile {
+            id: 9999,
+            pos: [2012.0, 10.0, 2000.0],
+            prev_pos: [2012.0, 12.0, 2000.0],
+            vel: [0.0, -50.0, 0.0],
+            gravity: 9.81,
+            target_pos: [2012.0, 10.0, 2000.0],
+            shooter_id: UnitId(1),
+            nation: NationId::Germany,
+            owner: PlayerId(1),
+            target_unit: None,
+            kind: ProjectileKind::ArtilleryHe,
+            pen_mm: 0.0,
+            damage_ap: 0.0,
+            damage_he: 1.0, // tiny HE so the -20 SMArt-155 hit is unmistakable
+            he_radius_m: 15.0,
+            suppression: 10.0,
+            age: 1.0,
+            max_age: 10.0,
+        };
+        w.resolve_impact(&proj, [2012.0, 10.0, 2000.0], None, &map);
+        let hp_after = w.find_unit(target_id).unwrap().hp;
+        assert!(
+            hp_after <= 96.0,
+            "P1's per-player PrecisionArty SMArt-155 top-attack must trigger (-20 HP), hp_after={hp_after}"
+        );
     }
 }
