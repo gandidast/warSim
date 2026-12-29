@@ -27,6 +27,17 @@ impl Default for WaveState {
     }
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AiBrainSnapshot {
+    pub wave_label: &'static str,
+    pub wave_age_sec: f32,
+    pub main_objective: Option<[f32; 2]>,
+    pub flank_objective: Option<[f32; 2]>,
+    pub remembered_count: usize,
+    pub retreating_count: usize,
+    pub blob_detected: bool,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) struct AiBrainState {
     pub remembered_enemies: Vec<EnemyMemory>,
@@ -81,6 +92,26 @@ struct SpottedEnemy {
 }
 
 impl SimWorld {
+    /// Read-only snapshot of an AI slot's tactical planner state for telemetry logging.
+    pub fn ai_brain_snapshot(&self, brain_idx: usize) -> AiBrainSnapshot {
+        let Some(b) = self.ai_brains.get(brain_idx) else {
+            return AiBrainSnapshot::default();
+        };
+        let (wave_label, started_at) = match b.wave_state {
+            WaveState::Gathering { started_at } => ("Gather", started_at),
+            WaveState::Assaulting { started_at } => ("Assault", started_at),
+        };
+        AiBrainSnapshot {
+            wave_label,
+            wave_age_sec: (self.sim_time_sec - started_at).max(0.0),
+            main_objective: b.main_objective,
+            flank_objective: b.flank_objective,
+            remembered_count: b.remembered_enemies.len(),
+            retreating_count: b.retreating_for_repair.len(),
+            blob_detected: detect_enemy_armor_blob(&b.remembered_enemies).is_some(),
+        }
+    }
+
     /// Unified, fair-budget tactical AI used in both Singleplayer and 2–4 Player Multiplayer.
     /// Reads only live spotted enemies, active counter-battery pings, and bounded memory.
     pub(crate) fn run_tactical_ai(
@@ -636,6 +667,23 @@ impl SimWorld {
         self.ai_brains[brain_idx].flank_objective = Some(flank_obj);
         self.ai_brains[brain_idx].staging_point = Some(staging_pt);
         self.ai_brains[brain_idx].wave_state = wave_state;
+        if std::mem::discriminant(&prev_wave) != std::mem::discriminant(&wave_state) {
+            let prev_lbl = match prev_wave {
+                WaveState::Gathering { .. } => "Gather",
+                WaveState::Assaulting { .. } => "Assault",
+            };
+            let next_lbl = match wave_state {
+                WaveState::Gathering { .. } => "Gather",
+                WaveState::Assaulting { .. } => "Assault",
+            };
+            self.push_telemetry(format!(
+                "AI_WAVE P{}({}) {prev_lbl}->{next_lbl} obj=[{},{}]",
+                pid.0,
+                nation.short_code(),
+                main_obj[0].round() as i32,
+                main_obj[1].round() as i32,
+            ));
+        }
 
         // Precompute crossfire wing anchors when facing an enemy armor deathball.
         let (blob_left_wing, blob_right_wing) = if let Some(bc) = enemy_armor_blob {
@@ -1653,6 +1701,13 @@ impl SimWorld {
                     if let Some(jid) = jet_id
                         && self.call_airstrike_for_player(map, pid, nation, &jid, tgt)
                     {
+                        self.push_telemetry(format!(
+                            "AI_ACT P{}({}) CAS={jid}->[{},{}]",
+                            pid.0,
+                            nation.short_code(),
+                            tgt[0].round() as i32,
+                            tgt[1].round() as i32,
+                        ));
                         self.ai_mark_airstrike(pid, nation);
                     }
                 }
@@ -1864,6 +1919,13 @@ impl SimWorld {
                 && cp >= jcost
                 && self.call_airstrike_for_player(map, pid, nation, &jid, tgt)
             {
+                self.push_telemetry(format!(
+                    "AI_ACT P{}({}) CAS={jid}->[{},{}]",
+                    pid.0,
+                    nation.short_code(),
+                    tgt[0].round() as i32,
+                    tgt[1].round() as i32,
+                ));
                 self.ai_mark_airstrike(pid, nation);
                 self.ai_mark_econ(pid, nation);
                 return;
@@ -2143,20 +2205,30 @@ impl SimWorld {
     }
 
     fn ai_buy_upgrade(&mut self, pid: PlayerId, nation: NationId, upg: TechUpgradeId) -> bool {
-        if !self.is_multiplayer {
-            return self.buy_upgrade(nation, upg);
+        let ok = if !self.is_multiplayer {
+            self.buy_upgrade(nation, upg)
+        } else {
+            let cost = upg.cost_cp() as f32;
+            if let Some(ps) = self.player_state_mut(pid)
+                && !ps.tech.has(upg)
+                && !ps.tech.is_blocked_by_sibling(upg)
+                && ps.cp >= cost
+            {
+                ps.cp -= cost;
+                ps.tech.unlocked.push(upg);
+                true
+            } else {
+                false
+            }
+        };
+        if ok {
+            self.push_telemetry(format!(
+                "AI_BUY P{}({}) Tech={upg:?}",
+                pid.0,
+                nation.short_code(),
+            ));
         }
-        let cost = upg.cost_cp() as f32;
-        if let Some(ps) = self.player_state_mut(pid)
-            && !ps.tech.has(upg)
-            && !ps.tech.is_blocked_by_sibling(upg)
-            && ps.cp >= cost
-        {
-            ps.cp -= cost;
-            ps.tech.unlocked.push(upg);
-            return true;
-        }
-        false
+        ok
     }
 
     fn ai_launch_drone(
@@ -2168,7 +2240,17 @@ impl SimWorld {
         spend_cp: bool,
     ) -> bool {
         if !self.is_multiplayer {
-            return self.call_recon_drone(map, nation, target);
+            let ok = self.call_recon_drone(map, nation, target);
+            if ok {
+                self.push_telemetry(format!(
+                    "AI_ACT P{}({}) Drone->[{},{}]",
+                    pid.0,
+                    nation.short_code(),
+                    target[0].round() as i32,
+                    target[1].round() as i32,
+                ));
+            }
+            return ok;
         }
         if let Some(ps) = self.player_state_mut(pid) {
             if spend_cp {
@@ -2202,6 +2284,13 @@ impl SimWorld {
             hp: 28.0,
             max_hp: 28.0,
         });
+        self.push_telemetry(format!(
+            "AI_ACT P{}({}) Drone->[{},{}]",
+            pid.0,
+            nation.short_code(),
+            target[0].round() as i32,
+            target[1].round() as i32,
+        ));
         true
     }
 
@@ -2214,7 +2303,15 @@ impl SimWorld {
         rally: [f32; 2],
     ) -> bool {
         if !self.is_multiplayer {
-            return self.requisition_unit(map, nation, arch_id, Some(rally)).is_some();
+            let ok = self.requisition_unit(map, nation, arch_id, Some(rally)).is_some();
+            if ok {
+                self.push_telemetry(format!(
+                    "AI_BUY P{}({}) Unit={arch_id}",
+                    pid.0,
+                    nation.short_code(),
+                ));
+            }
+            return ok;
         }
         let Some(arch) = self
             .cfg_for(nation)
@@ -2275,6 +2372,11 @@ impl SimWorld {
         } else {
             self.issue_move_formation(map, &[uid], rally, OrderMoveMode::AttackMove);
         }
+        self.push_telemetry(format!(
+            "AI_BUY P{}({}) Unit={arch_id}",
+            pid.0,
+            nation.short_code(),
+        ));
         true
     }
 

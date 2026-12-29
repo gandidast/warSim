@@ -1742,6 +1742,7 @@ pub struct SimWorld {
     pub explosions: Vec<ExplosionEvent>,
     pub zones: Vec<CaptureZone>,
     pub combat_log: Vec<CombatLogEntry>,
+    pub telemetry_events: Vec<String>,
     pub ai_enabled_deu: bool,
     pub ai_enabled_rus: bool,
     pub ai_difficulty: AiDifficulty,
@@ -1942,6 +1943,7 @@ impl SimWorld {
             explosions: Vec::new(),
             zones: Vec::new(),
             combat_log: Vec::new(),
+            telemetry_events: Vec::new(),
             ai_enabled_deu,
             ai_enabled_rus,
             ai_difficulty: AiDifficulty::Medium,
@@ -4341,7 +4343,7 @@ impl SimWorld {
         id
     }
 
-    fn log_event(&mut self, nation: Option<NationId>, text: String) {
+    pub fn log_event(&mut self, nation: Option<NationId>, text: String) {
         self.combat_log.push(CombatLogEntry {
             time_sec: self.sim_time_sec,
             nation,
@@ -4528,7 +4530,7 @@ impl SimWorld {
         self.ai_difficulty = difficulty;
     }
 
-    fn cp_income_for(&self, nation: NationId) -> f32 {
+    pub(crate) fn cp_income_for(&self, nation: NationId) -> f32 {
         if !self.mission_mode.uses_live_economy() {
             return 0.0;
         }
@@ -4558,7 +4560,7 @@ impl SimWorld {
         }
     }
 
-    fn strength_pct(&self, nation: NationId) -> f32 {
+    pub(crate) fn strength_pct(&self, nation: NationId) -> f32 {
         let initial = if self.side_idx(nation) == 0 {
             self.initial_hp_deu
         } else {
@@ -7509,6 +7511,15 @@ impl SimWorld {
         self.drones.retain(|d| d.remaining_sec > 0.0 && d.hp > 0.0);
     }
 
+    pub(crate) fn push_telemetry(&mut self, msg: String) {
+        let s = self.sim_time_sec.max(0.0).round() as u32;
+        if self.telemetry_events.len() >= 512 {
+            self.telemetry_events.drain(0..64);
+        }
+        self.telemetry_events
+            .push(format!("[t={:02}:{:02}] {msg}", s / 60, s % 60));
+    }
+
     fn update_minefields(&mut self, dt: f32, map: &MapData) {
         if self.minefields.is_empty() {
             return;
@@ -7648,6 +7659,7 @@ impl SimWorld {
             }
             let dead_pos = self.units[ui].pos;
             let dead_cost = self.units[ui].archetype.cost_cp;
+            let dead_role = self.units[ui].archetype.role.short_tag_de();
             self.units[ui].alive = false;
             self.units[ui].hp = 0.0;
             self.units[ui].vel = [0.0; 3];
@@ -7671,6 +7683,10 @@ impl SimWorld {
                 kind: ExplosionKind::UnitDestroyed,
             });
             logs.push((Some(self.enemy_nation_of(dead_nation)), format!("Mine zerstört {dead_cs}!")));
+            self.push_telemetry(format!(
+                "KILL Mine -> {dead_cs}[{dead_role}] ({})",
+                dead_nation.short_code()
+            ));
         }
 
         for (nat, txt) in logs {
@@ -10934,6 +10950,7 @@ impl SimWorld {
         }
 
         let mut killed_units: Vec<(usize, UnitId, NationId)> = Vec::new();
+        let mut direct_hit_info: Option<(UnitId, f32, ArmorArc)> = None;
         let is_top_attack =
             matches!(proj.kind, ProjectileKind::ArtilleryHe | ProjectileKind::BombCluster);
 
@@ -10982,6 +10999,7 @@ impl SimWorld {
                     let travel_dist = dist_xz_3d(shooter_pos, self.units[ti].pos);
                     let to_shooter = [-proj.vel[0], -proj.vel[2]];
                     let arc = armor_arc(self.units[ti].hull_yaw, to_shooter, is_top_attack);
+                    direct_hit_info = Some((tid, travel_dist, arc));
                     let armor = self.units[ti].archetype.armor;
                     let armor_mult = self
                         .tech_for_player(self.units[ti].owner, self.units[ti].nation)
@@ -11303,6 +11321,8 @@ impl SimWorld {
             let dead_pos = self.units[ti].pos;
             let dead_callsign = self.units[ti].callsign.clone();
             let dead_cost_cp = self.units[ti].archetype.cost_cp;
+            let dead_role = self.units[ti].archetype.role.short_tag_de();
+            let dead_id = self.units[ti].id;
             let passengers = std::mem::take(&mut self.units[ti].passengers);
 
             self.units[ti].alive = false;
@@ -11340,11 +11360,24 @@ impl SimWorld {
                 }
             }
 
-            let shooter_callsign = if let Some(s) = self.find_unit_mut(proj.shooter_id) {
-                s.kills += 1;
-                s.callsign.clone()
-            } else {
-                nation_code(proj.nation).to_string()
+            let (shooter_callsign, shooter_role, shooter_pos) =
+                if let Some(s) = self.find_unit_mut(proj.shooter_id) {
+                    s.kills += 1;
+                    (s.callsign.clone(), s.archetype.role.short_tag_de(), s.pos)
+                } else {
+                    (nation_code(proj.nation).to_string(), "?", hit_pos)
+                };
+            let (kill_dist, arc_str) = match direct_hit_info {
+                Some((id, d, arc)) if id == dead_id => (
+                    d,
+                    match arc {
+                        ArmorArc::Front => "Front",
+                        ArmorArc::Side => "Side",
+                        ArmorArc::Rear => "Rear",
+                        ArmorArc::Top => "Top",
+                    },
+                ),
+                _ => (dist_xz_3d(shooter_pos, dead_pos), "Splash"),
             };
 
             self.explosions.push(ExplosionEvent {
@@ -11358,6 +11391,15 @@ impl SimWorld {
                 Some(proj.nation),
                 format!("{shooter_callsign} zerstört {dead_callsign}!"),
             );
+            self.push_telemetry(format!(
+                "KILL P{}({}) {shooter_callsign}[{shooter_role}] -> P{}({}) {dead_callsign}[{dead_role}] via {:?} dist={:.0}m arc={arc_str}",
+                proj.owner.0,
+                proj.nation.short_code(),
+                dead_owner.0,
+                dead_nation.short_code(),
+                proj.kind,
+                kill_dist,
+            ));
 
             // Emergency dismount for surviving passengers (50–70% HP, Pinned morale).
             for (pi, pass_id) in passengers.into_iter().enumerate() {
@@ -11490,6 +11532,7 @@ impl SimWorld {
             }
 
             for (nat, txt) in zone_logs {
+                self.push_telemetry(format!("ZONE {txt}"));
                 self.log_event(nat, txt);
             }
         }
@@ -11899,6 +11942,7 @@ impl SimWorld {
 
             for (owner_opt, txt) in zone_logs {
                 let nat = owner_opt.and_then(|pid| self.player_state(pid).map(|p| p.nation));
+                self.push_telemetry(format!("ZONE {txt}"));
                 self.combat_log.push(CombatLogEntry {
                     time_sec: self.sim_time_sec,
                     nation: nat,

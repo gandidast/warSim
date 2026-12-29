@@ -310,6 +310,8 @@ pub enum UiAction {
     CloseSpBattleConfig,
     SaveTeamPreset(String),
     DeleteTeamPreset(String),
+    SaveBattleLog,
+    OpenBattleLogsFolder,
     ReturnToMainMenu,
     ResumeBattle,
     RestartBattle,
@@ -8431,15 +8433,66 @@ pub fn draw_mp_status_badge(ctx: &Context, label: &str, color: Color32) {
         });
 }
 
+fn draw_battle_log_buttons(ui: &mut egui::Ui, width: f32, log_saved: bool, actions: &mut Vec<UiAction>) {
+    let bw = (width - 6.0) * 0.5;
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        let save_lbl = if log_saved {
+            "✓ Log gesichert"
+        } else {
+            "Log sichern"
+        };
+        let save_btn = egui::Button::new(
+            RichText::new(save_lbl)
+                .size(11.0)
+                .strong()
+                .color(if log_saved { BADGE_GOOD } else { BRASS_BRIGHT }),
+        )
+        .min_size(vec2(bw, 26.0))
+        .fill(if log_saved {
+            Color32::from_rgba_unmultiplied(30, 62, 42, 220)
+        } else {
+            CARD_BG
+        })
+        .stroke(Stroke::new(
+            1.0,
+            if log_saved { BADGE_GOOD } else { with_alpha(BRASS, 150) },
+        ));
+        if ui
+            .add(save_btn)
+            .on_hover_text("Speichert dieses Gefechts-Log dauerhaft im Unterordner saved/ (Auto-Logs rotieren nach 5 Matches)")
+            .clicked()
+        {
+            actions.push(UiAction::SaveBattleLog);
+        }
+        let open_btn = egui::Button::new(
+            RichText::new("Log-Ordner")
+                .size(11.0)
+                .color(TEXT_PRIMARY),
+        )
+        .min_size(vec2(bw, 26.0))
+        .fill(CARD_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE));
+        if ui
+            .add(open_btn)
+            .on_hover_text("Öffnet %LOCALAPPDATA%\\WarSim\\logs im Explorer")
+            .clicked()
+        {
+            actions.push(UiAction::OpenBattleLogsFolder);
+        }
+    });
+}
+
 pub fn build_pause_menu_ex(
     ctx: &Context,
     fps_cap: u32,
     shadow_quality: ShadowQuality,
     is_mp: bool,
     is_mp_host: bool,
+    log_saved: bool,
 ) -> Vec<UiAction> {
     if !is_mp {
-        return build_pause_menu(ctx, fps_cap, shadow_quality);
+        return build_pause_menu(ctx, fps_cap, shadow_quality, log_saved);
     }
     let mut actions = Vec::new();
     draw_scrim(ctx, "warsim_pause_scrim");
@@ -8506,6 +8559,10 @@ pub fn build_pause_menu_ex(
                 if ui.add(leave).clicked() {
                     actions.push(UiAction::ReturnToMainMenu);
                 }
+                if is_mp_host {
+                    ui.add_space(6.0);
+                    draw_battle_log_buttons(ui, w, log_saved, &mut actions);
+                }
                 ui.add_space(4.0);
                 let q = egui::Button::new(RichText::new("Beenden").size(12.5).color(TEXT_SECONDARY))
                     .min_size(vec2(w, 30.0))
@@ -8523,6 +8580,7 @@ pub fn build_pause_menu(
     ctx: &Context,
     fps_cap: u32,
     shadow_quality: ShadowQuality,
+    log_saved: bool,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     draw_scrim(ctx, "warsim_pause_scrim");
@@ -8590,6 +8648,9 @@ pub fn build_pause_menu(
                     }
                     ui.add_space(4.0);
                 }
+
+                ui.add_space(6.0);
+                draw_battle_log_buttons(ui, w, log_saved, &mut actions);
 
                 ui.add_space(8.0);
                 let (rr2, _) = ui.allocate_exact_size(vec2(w, 1.0), Sense::hover());
@@ -8659,11 +8720,22 @@ pub fn build_pause_menu(
 // 4. After-Action Report Overlay
 // ---------------------------------------------------------------------------
 
+#[cfg(test)]
 pub fn build_after_action(
     ctx: &Context,
     sim: &SimHudView<'_>,
     nations: &NationCatalog,
     is_lan: bool,
+) -> Vec<UiAction> {
+    build_after_action_ex(ctx, sim, nations, is_lan, false)
+}
+
+pub fn build_after_action_ex(
+    ctx: &Context,
+    sim: &SimHudView<'_>,
+    nations: &NationCatalog,
+    is_lan: bool,
+    log_saved: bool,
 ) -> Vec<UiAction> {
     let mut actions = Vec::new();
     draw_scrim(ctx, "warsim_aar_scrim");
@@ -8771,7 +8843,18 @@ pub fn build_after_action(
                                 });
                             }
                         });
-                    ui.add_space(14.0);
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        draw_battle_log_buttons(ui, 300.0, log_saved, &mut actions);
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new("Auto-Logs: max. 5")
+                                    .font(FontId::monospace(9.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.add_space(10.0);
                     let bw = (w - 10.0) * 0.5;
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 10.0;
@@ -9077,7 +9160,19 @@ pub fn build_after_action(
                     }
                 });
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    draw_battle_log_buttons(ui, 290.0, log_saved, &mut actions);
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new("Auto-Logs: max. 5")
+                                .font(FontId::monospace(9.5))
+                                .color(TEXT_MUTED),
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
                 let btn_w = (w - 10.0) * 0.5;
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 10.0;

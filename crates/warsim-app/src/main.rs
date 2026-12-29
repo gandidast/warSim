@@ -4,7 +4,7 @@ mod ui;
 
 use menu_ui::{
     AppMode, CommandMode, ScreenBadgeHit, SkirmishSetup, UiAction, apply_tactical_theme,
-    build_after_action, build_battle_hud, build_direct_control_hud, build_main_menu,
+    build_after_action_ex, build_battle_hud, build_direct_control_hud, build_main_menu,
     build_pause_menu_ex, draw_mp_status_badge, draw_sandbox_overlays,
 };
 use mp_ui::{MpAction, MpUiState, QuickMpSetup, build_mp_browser, build_mp_lobby};
@@ -582,6 +582,8 @@ struct App {
     ui_state: UiState,
     nations: NationCatalog,
     sim: Option<SimWorld>,
+    battle_logger: Option<warsim_core::BattleLogRecorder>,
+    battle_log_saved: bool,
     sim_accum: f32,
     sim_speed: f32,
     prev_nonzero_speed: f32,
@@ -716,6 +718,8 @@ impl App {
             },
             nations,
             sim: None,
+            battle_logger: None,
+            battle_log_saved: false,
             sim_accum: 0.0,
             sim_speed: 1.0,
             prev_nonzero_speed: 1.0,
@@ -1015,6 +1019,37 @@ impl App {
         }
         self.mode = AppMode::InBattle;
         self.sim_dirty = true;
+        self.start_battle_log();
+    }
+
+    fn finalize_battle_log(&mut self) {
+        if let (Some(logger), Some(sim)) = (self.battle_logger.as_mut(), self.sim.as_mut()) {
+            logger.finalize(sim, &self.map);
+        }
+        self.battle_logger = None;
+    }
+
+    fn start_battle_log(&mut self) {
+        self.finalize_battle_log();
+        self.battle_log_saved = false;
+        if self.is_mp_client() {
+            return;
+        }
+        if let Some(sim) = &self.sim
+            && !sim.sandbox_mode
+        {
+            match warsim_core::BattleLogRecorder::start_new(
+                sim,
+                &self.map,
+                warsim_core::default_battle_log_dir(),
+            ) {
+                Ok(rec) => {
+                    log::info!("Battle telemetry log started: {}", rec.auto_path().display());
+                    self.battle_logger = Some(rec);
+                }
+                Err(e) => log::warn!("Could not start battle telemetry log: {e}"),
+            }
+        }
     }
 
     fn is_mp_client(&self) -> bool {
@@ -1123,6 +1158,7 @@ impl App {
         }
         self.mode = AppMode::InBattle;
         self.sim_dirty = true;
+        self.start_battle_log();
     }
 
     fn apply_mp_action(&mut self, action: MpAction) {
@@ -1518,6 +1554,7 @@ impl App {
                 self.mode = AppMode::MultiplayerBrowser;
             }
             UiAction::ReturnToMpLobby => {
+                self.finalize_battle_log();
                 self.sim = None;
                 self.selected_units.clear();
                 self.command_mode = CommandMode::None;
@@ -1626,7 +1663,49 @@ impl App {
                     log::error!("Failed to delete custom preset: {e}");
                 }
             }
+            UiAction::SaveBattleLog => {
+                if let (Some(logger), Some(sim)) = (self.battle_logger.as_mut(), self.sim.as_mut())
+                {
+                    match logger.save_permanent(sim, &self.map) {
+                        Ok(path) => {
+                            self.battle_log_saved = true;
+                            log::info!("Battle log saved permanently: {}", path.display());
+                            sim.log_event(
+                                None,
+                                format!(
+                                    "Gefechts-Log dauerhaft gesichert ({})",
+                                    path.file_name()
+                                        .and_then(|n| n.to_str())
+                                        .unwrap_or("saved.log")
+                                ),
+                            );
+                        }
+                        Err(e) => log::warn!("Failed to save battle log: {e}"),
+                    }
+                }
+            }
+            UiAction::OpenBattleLogsFolder => {
+                let dir = self
+                    .battle_logger
+                    .as_ref()
+                    .map(|l| l.base_dir().to_path_buf())
+                    .unwrap_or_else(warsim_core::default_battle_log_dir);
+                let _ = std::fs::create_dir_all(&dir);
+                #[cfg(target_os = "windows")]
+                {
+                    let _ = std::process::Command::new("explorer").arg(&dir).spawn();
+                }
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("xdg-open").arg(&dir).spawn();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("open").arg(&dir).spawn();
+                }
+            }
             UiAction::ReturnToMainMenu => {
+                self.finalize_battle_log();
                 self.net_session = NetSession::None;
                 self.mp_ui.connecting_to = None;
                 self.lan_browser = None;
@@ -1648,12 +1727,14 @@ impl App {
                 }
             }
             UiAction::RestartBattle => {
+                self.finalize_battle_log();
                 self.net_session = NetSession::None;
                 self.mp_ui.connecting_to = None;
                 let s = self.setup.clone();
                 self.start_battle(s);
             }
             UiAction::QuitApp => {
+                self.finalize_battle_log();
                 if let Some(el) = event_loop {
                     el.exit();
                 }
@@ -2649,8 +2730,16 @@ impl App {
                     substeps += 1;
                     stepped_sim = true;
                 }
+                if stepped_sim
+                    && let Some(logger) = self.battle_logger.as_mut()
+                {
+                    logger.tick_if_due(sim, &self.map);
+                }
                 if !sim.sandbox_mode && sim.outcome != BattleOutcome::Ongoing {
                     self.mode = AppMode::AfterAction;
+                    if let Some(logger) = self.battle_logger.as_mut() {
+                        logger.finalize(sim, &self.map);
+                    }
                     if is_host
                         && let NetSession::Host(host) = &self.net_session
                     {
@@ -3032,6 +3121,7 @@ impl App {
                             self.shadow_quality,
                             is_lan,
                             is_mp_host_now,
+                            self.battle_log_saved,
                         );
                         p.extend(hud_acts);
                         p
@@ -3041,8 +3131,13 @@ impl App {
                     if let Some(sim) = &self.sim {
                         let hud_view = sim.hud_view();
                         let is_lan = !matches!(self.net_session, NetSession::None);
-                        menu_actions =
-                            build_after_action(ctx, &hud_view, &self.nations, is_lan);
+                        menu_actions = build_after_action_ex(
+                            ctx,
+                            &hud_view,
+                            &self.nations,
+                            is_lan,
+                            self.battle_log_saved,
+                        );
                     }
                 }
             }
@@ -3430,7 +3525,10 @@ impl ApplicationHandler for App {
         }
 
         match event {
-            WindowEvent::CloseRequested => event_loop.exit(),
+            WindowEvent::CloseRequested => {
+                self.finalize_battle_log();
+                event_loop.exit();
+            }
             WindowEvent::Focused(focused) => {
                 self.window_focused = focused;
             }
