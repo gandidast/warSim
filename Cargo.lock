@@ -3180,7 +3180,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "warsim-app"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "egui",
  "egui-wgpu",
@@ -3199,7 +3199,7 @@ dependencies = [
 
 [[package]]
 name = "warsim-core"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "glam",
  "rayon",
@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "warsim-launcher"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "eframe",
  "egui",
@@ -3223,7 +3223,7 @@ dependencies = [
 
 [[package]]
 name = "warsim-mapgen"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "glam",
  "rayon",
@@ -3233,7 +3233,7 @@ dependencies = [
 
 [[package]]
 name = "warsim-net"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bincode",
  "flate2",
@@ -3245,7 +3245,7 @@ dependencies = [
 
 [[package]]
 name = "warsim-render"
-version = "0.3.5"
+version = "0.3.6"
 dependencies = [
  "bytemuck",
  "glam",
