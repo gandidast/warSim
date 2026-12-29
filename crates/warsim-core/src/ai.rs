@@ -1,3 +1,4 @@
+use crate::los::BuildingGrid;
 use crate::map::{MapData, TerrainKind};
 use crate::nation::{NationId, UnitRole};
 use crate::sim::{SimWorld, dist_xz, format_callsign, nearest_point, order_target_dist, yaw_from_dir};
@@ -49,6 +50,7 @@ pub(crate) struct AiBrainState {
     pub last_smoke_barrage: f32,
     pub arty_last_ammo: Vec<(UnitId, u16)>,
     pub retreating_for_repair: Vec<UnitId>,
+    pub last_recon_buy: f32,
 }
 
 impl Default for AiBrainState {
@@ -63,6 +65,7 @@ impl Default for AiBrainState {
             last_smoke_barrage: -999.0,
             arty_last_ammo: Vec::new(),
             retreating_for_repair: Vec::new(),
+            last_recon_buy: -999.0,
         }
     }
 }
@@ -120,6 +123,7 @@ impl SimWorld {
         nation: NationId,
         diff: AiDifficulty,
         map: &MapData,
+        building_grid: &BuildingGrid,
     ) {
         let brain_idx = (pid.0 as usize).min(self.ai_brains.len() - 1);
         let is_mp = self.is_multiplayer;
@@ -643,6 +647,7 @@ impl SimWorld {
                 }
                 WaveState::Assaulting { started_at } => {
                     if !defense_emergency
+                        && now >= 75.0
                         && ffa_leader_urgency < 0.45
                         && !(my_zones_owned == 0 && assault_near_obj >= 1)
                         && (now - started_at) >= 42.0
@@ -1395,6 +1400,36 @@ impl SimWorld {
             }
 
             // --- Stage 7b: Weapon-Matchup Focus Fire (Hard+) ---
+            // Cancel stale, unspotted, or LOS-blocked AttackTarget orders so units never freeze!
+            let mut order = order;
+            if let UnitOrder::AttackTarget { target: tid } = order {
+                let stale = match self.find_unit_idx(tid) {
+                    None => true,
+                    Some(ti) => {
+                        let t = &self.units[ti];
+                        let d = dist_xz(pos_xz, [t.pos[0], t.pos[2]]);
+                        let spotted = if is_mp {
+                            t.is_spotted_for_team(my_team, self.player_team(t.owner))
+                        } else {
+                            t.is_spotted_for(nation, player_nation)
+                        };
+                        if !t.alive || t.is_embarked() || (!spotted && d > 110.0) {
+                            true
+                        } else if !self.units[ui].archetype.is_indirect && d <= max_r * 1.05 {
+                            self.can_engage(ui, ti, map, building_grid, nation, player_nation, true)
+                                .is_none()
+                        } else {
+                            false
+                        }
+                    }
+                };
+                if stale {
+                    self.units[ui].order = UnitOrder::Idle;
+                    self.units[ui].current_target = None;
+                    self.units[ui].waypoints.clear();
+                    order = UnitOrder::Idle;
+                }
+            }
             // Don't hijack idle/en-route flanking armor into a frontal AttackTarget charge against a tank deathball!
             let blob_flank_active = enemy_armor_blob.is_some_and(|bc| {
                 diff.uses_flanking()
@@ -1419,7 +1454,21 @@ impl SimWorld {
             {
                 let pri_target = enemy_details
                     .iter()
-                    .filter(|e| dist_xz(pos_xz, e.pos) <= max_r * 0.92)
+                    .filter(|e| {
+                        dist_xz(pos_xz, e.pos) <= max_r * 0.92
+                            && self.find_unit_idx(e.id).is_some_and(|ti| {
+                                self.can_engage(
+                                    ui,
+                                    ti,
+                                    map,
+                                    building_grid,
+                                    nation,
+                                    player_nation,
+                                    true,
+                                )
+                                .is_some()
+                            })
+                    })
                     .max_by(|a, b| {
                         let score_a = matchup_target_score(role, a.role, a.hp_frac, dist_xz(pos_xz, a.pos));
                         let score_b = matchup_target_score(role, b.role, b.hp_frac, dist_xz(pos_xz, b.pos));
@@ -1851,10 +1900,37 @@ impl SimWorld {
             .iter()
             .filter(|e| !e.role.is_air() && !e.role.is_logistics())
             .count();
+        let own_mbts_pre = self
+            .units
+            .iter()
+            .filter(|u| {
+                u.alive
+                    && u.archetype.role == UnitRole::MainBattleTank
+                    && if is_mp { u.owner == pid } else { u.nation == nation }
+            })
+            .count();
         let frontline_under_pressure =
             diff.uses_counter_buying() && own_ground_combat + 1 < spotted_ground_enemies && cp < 450.0;
+        if tier == 1
+            && own_mbts_pre >= 2
+            && !frontline_under_pressure
+            && !tech.has(TechUpgradeId::UnlockTier3)
+        {
+            let t3_cost = TechUpgradeId::UnlockTier3.cost_cp() as f32;
+            if cp >= t3_cost + 20.0 {
+                if self.ai_buy_upgrade(pid, nation, TechUpgradeId::UnlockTier3) {
+                    self.ai_mark_econ(pid, nation);
+                    return;
+                }
+            } else if cp >= 180.0 && own_ground_combat >= 6 {
+                return;
+            }
+        }
         for &upg in &upgrade_order {
+            let allow_tier2_emergency =
+                upg == TechUpgradeId::UnlockTier2 && own_mbts_pre == 0 && tier == 0;
             if frontline_under_pressure
+                && !allow_tier2_emergency
                 && matches!(upg, TechUpgradeId::UnlockTier2 | TechUpgradeId::UnlockTier3)
             {
                 continue;
@@ -1998,14 +2074,25 @@ impl SimWorld {
         // 5. Threat-Reactive Counter-Buying Scorer (Hard+) vs Simple Roster (Easy/Medium)
         let chosen_arch = if diff.uses_counter_buying() {
             let air_threat = threat.helis + threat.jets;
-            let desired_atgms = (threat.mbts / 2).clamp(2, 10);
+            let is_small_scale = matches!(self.battle_scale, BattleScale::Tiny | BattleScale::Small);
+            let brain_idx = (pid.0 as usize).min(self.ai_brains.len() - 1);
+            let recon_cd_ok = self.sim_time_sec >= self.ai_brains[brain_idx].last_recon_buy + 75.0;
+            let desired_atgms = if is_small_scale {
+                (threat.mbts / 2).clamp(1, 3)
+            } else {
+                (threat.mbts / 2).clamp(2, 7)
+            };
             let desired_helis = if threat.aa <= 1 {
                 (threat.mbts / 3).clamp(1, 5)
             } else {
                 1
             };
             let desired_aa = (threat.helis + threat.jets + 1).clamp(1, 6);
-            let desired_arty = (2 + threat.mbts / 8 + threat.garrisoned_inf / 3).clamp(2, 5);
+            let desired_arty = if is_small_scale {
+                1
+            } else {
+                (2 + threat.mbts / 8 + threat.garrisoned_inf / 3).clamp(2, 4)
+            };
             let mut best: Option<(String, f32, f32)> = None; // (id, cost, score)
             for a in &cfg.units {
                 if a.tech_tier > tier || a.role == UnitRole::CommandVehicle {
@@ -2042,39 +2129,45 @@ impl SimWorld {
                         }
                     }
                     UnitRole::Recon => {
-                        if own_recon == 0 {
-                            125.0
-                        } else if own_recon == 1 && !matches!(self.battle_scale, BattleScale::Tiny | BattleScale::Small) {
-                            65.0
+                        if !recon_cd_ok {
+                            -25.0
+                        } else if own_recon == 0 {
+                            92.0
+                        } else if own_recon == 1 && !is_small_scale {
+                            78.0
                         } else {
-                            10.0
+                            -25.0
                         }
                     }
                     UnitRole::AtgmTeam => {
-                        if own_atgms < desired_atgms && threat.mbts >= 3 {
-                            126.0
+                        if own_mbts == 0 && tier >= 1 {
+                            70.0
+                        } else if own_atgms < desired_atgms && threat.mbts >= 3 {
+                            110.0
                         } else if own_atgms < desired_atgms && threat.mbts >= own_mbts {
-                            122.0
+                            104.0
                         } else if own_atgms < desired_atgms {
-                            92.0
+                            84.0
                         } else if own_atgms < 1 {
-                            62.0
+                            58.0
                         } else {
-                            20.0
+                            12.0
                         }
                     }
                     UnitRole::Logistics => {
                         if needy_units >= 2 && own_log == 0 {
-                            108.0
+                            104.0
                         } else if own_log == 0 && alive_count >= 6 {
-                            58.0
+                            64.0
                         } else {
                             -30.0
                         }
                     }
                     UnitRole::SelfPropelledArtillery => {
-                        if own_arty < desired_arty && threat.mbts >= 3 {
-                            114.0
+                        if own_mbts < 1 && own_arty >= 1 {
+                            -10.0
+                        } else if own_arty < desired_arty && threat.mbts >= 3 {
+                            106.0
                         } else if own_arty < desired_arty
                             && (enemy_armor_blob.is_some()
                                 || threat.garrisoned_inf > 0
@@ -2082,30 +2175,38 @@ impl SimWorld {
                                 || threat.arty > 0
                                 || own_arty == 0)
                         {
-                            108.0
+                            94.0
                         } else {
-                            15.0
+                            10.0
                         }
                     }
                     UnitRole::InfantryFightingVehicle => {
-                        if threat.infantry + threat.atgms > own_ifvs * 2 {
-                            95.0
+                        if own_ifvs < 2 && own_mbts >= 1 {
+                            112.0
+                        } else if threat.infantry + threat.atgms > own_ifvs * 2 {
+                            96.0
                         } else {
                             72.0
                         }
                     }
                     UnitRole::MainBattleTank => {
-                        if own_mbts < 2 || threat.mbts >= own_mbts {
-                            102.0
+                        if own_mbts < 2 {
+                            142.0
+                        } else if own_mbts < 4 || threat.mbts >= own_mbts {
+                            130.0
+                        } else if threat.mbts + 1 >= own_mbts {
+                            116.0
                         } else {
-                            82.0
+                            86.0
                         }
                     }
                     UnitRole::LineInfantry => {
                         if own_inf < 2 {
-                            88.0
+                            100.0
+                        } else if own_inf < 4 {
+                            84.0
                         } else {
-                            52.0
+                            48.0
                         }
                     }
                     UnitRole::AttackHelicopter => {
@@ -2121,7 +2222,7 @@ impl SimWorld {
                         if diff.uses_stealth_scouting()
                             && map.river_enabled
                             && own_bridge_layers == 0
-                            && !matches!(self.battle_scale, BattleScale::Tiny | BattleScale::Small)
+                            && !is_small_scale
                         {
                             72.0
                         } else {
@@ -2139,8 +2240,10 @@ impl SimWorld {
             if let Some((id, cost, score)) = best {
                 if score > 0.0 && cost <= cp {
                     Some((id, cost))
-                } else if cost <= cp + 65.0 && score >= 100.0 {
-                    // Smart saving: wait briefly to afford the ideal high-priority counter!
+                } else if (score >= 115.0 && cost <= cp + 185.0)
+                    || (score >= 100.0 && cost <= cp + 85.0)
+                {
+                    // Smart saving: wait briefly to afford the ideal high-priority unit/counter!
                     return;
                 } else {
                     None
@@ -2209,7 +2312,7 @@ impl SimWorld {
             self.buy_upgrade(nation, upg)
         } else {
             let cost = upg.cost_cp() as f32;
-            if let Some(ps) = self.player_state_mut(pid)
+            let bought = if let Some(ps) = self.player_state_mut(pid)
                 && !ps.tech.has(upg)
                 && !ps.tech.is_blocked_by_sibling(upg)
                 && ps.cp >= cost
@@ -2219,7 +2322,11 @@ impl SimWorld {
                 true
             } else {
                 false
+            };
+            if bought {
+                self.apply_doctrine_unit_bonuses(pid, nation, upg);
             }
+            bought
         };
         if ok {
             self.push_telemetry(format!(
@@ -2305,6 +2412,15 @@ impl SimWorld {
         if !self.is_multiplayer {
             let ok = self.requisition_unit(map, nation, arch_id, Some(rally)).is_some();
             if ok {
+                if self
+                    .cfg_for(nation)
+                    .units
+                    .iter()
+                    .any(|a| a.id == arch_id && a.role == UnitRole::Recon)
+                {
+                    let bi = (pid.0 as usize).min(self.ai_brains.len() - 1);
+                    self.ai_brains[bi].last_recon_buy = self.sim_time_sec;
+                }
                 self.push_telemetry(format!(
                     "AI_BUY P{}({}) Unit={arch_id}",
                     pid.0,
@@ -2372,6 +2488,10 @@ impl SimWorld {
         } else {
             self.issue_move_formation(map, &[uid], rally, OrderMoveMode::AttackMove);
         }
+        if arch.role == UnitRole::Recon {
+            let bi = (pid.0 as usize).min(self.ai_brains.len() - 1);
+            self.ai_brains[bi].last_recon_buy = self.sim_time_sec;
+        }
         self.push_telemetry(format!(
             "AI_BUY P{}({}) Unit={arch_id}",
             pid.0,
@@ -2408,14 +2528,17 @@ fn pick_drone_target(
     main_obj: [f32; 2],
     own_combat_pts: &[[f32; 2]],
 ) -> Option<[f32; 2]> {
-    if let Some(&ping) = cb_pings.first() {
-        return Some(ping);
-    }
     if let Some(&z) = target_zones
         .iter()
         .find(|&&zc| own_combat_pts.iter().all(|&op| dist_xz(op, zc) > 220.0))
     {
         return Some(z);
+    }
+    if own_combat_pts.iter().all(|&op| dist_xz(op, main_obj) > 220.0) {
+        return Some(main_obj);
+    }
+    if let Some(&ping) = cb_pings.first() {
+        return Some(ping);
     }
     Some(main_obj)
 }
@@ -2600,7 +2723,7 @@ mod tests {
             h.spotted_by_enemy = 5.0;
             h.spotted_mask = 0x0F;
         }
-        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map);
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map, &grid);
         assert!(
             w.units.iter().any(|u| u.alive && u.nation == NationId::Russia && u.archetype.role == UnitRole::AirDefense),
             "Hard AI must counter-buy AirDefense when enemy helicopter is spotted"
@@ -2628,7 +2751,7 @@ mod tests {
             timer: 12.0,
         });
         let _ = grid;
-        w2.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map);
+        w2.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hard, &map, &grid);
         match w2.find_unit(spg_id).unwrap().order {
             UnitOrder::FirePosition { target, smoke: false } => {
                 assert!(dist_xz(target, [ping_pos[0], ping_pos[2]]) < 10.0);
@@ -2689,7 +2812,7 @@ mod tests {
             r.spotted_by_enemy = 4.0;
         }
 
-        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map);
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map, &BuildingGrid::build(&map));
 
         // 1. Stealth Recon set to HoldFire and moving away from spotted position.
         let r_after = w.find_unit(recon_id).unwrap();
@@ -2704,7 +2827,7 @@ mod tests {
 
         // 2b. SPG Shoot-and-Scoot triggered once 3 rounds have been fired from this position.
         w.ai_brains[1].arty_last_ammo = vec![(spg_id, cur_ammo + 3)];
-        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map);
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Extreme, &map, &BuildingGrid::build(&map));
         assert!(
             matches!(w.find_unit(spg_id).unwrap().order, UnitOrder::MoveTo { .. }),
             "Extreme AI SPG must shoot-and-scoot after firing a 3-round salvo"
@@ -2888,7 +3011,7 @@ mod tests {
         let s1 = w.spawn_unit(&map, PlatoonId(12), NationId::Russia, shturm, "S-1".to_string(), [3200.0, 2048.0], -std::f32::consts::FRAC_PI_2);
         let aa1 = w.spawn_unit(&map, PlatoonId(13), NationId::Russia, tung, "AA-1".to_string(), [2600.0, 2048.0], -std::f32::consts::FRAC_PI_2);
 
-        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hardcore, &map);
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hardcore, &map, &BuildingGrid::build(&map));
 
         // Armor blob detection should find the cluster center.
         let blob = detect_enemy_armor_blob(&w.ai_brains[1].remembered_enemies)
@@ -2960,7 +3083,7 @@ mod tests {
         w.team_vp[2] = 100.0;
         let leader_z = w.zones[1].center;
 
-        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map);
+        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map, &BuildingGrid::build(&map));
         let chosen = w.ai_brains[2].main_objective.expect("main objective");
         assert!(
             dist_xz(chosen, leader_z) < 10.0,
@@ -3163,7 +3286,7 @@ mod tests {
         w.players[2].last_ai_airstrike = -60.0;
         w.players[2].last_ai_econ = -60.0;
 
-        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map);
+        w.run_tactical_ai(PlayerId(2), NationId::France, AiDifficulty::Hardcore, &map, &BuildingGrid::build(&map));
 
         let chosen = w.ai_brains[2].main_objective.expect("main objective");
         assert!(
@@ -3194,6 +3317,92 @@ mod tests {
         assert!(
             w.units.iter().any(|u| u.alive && u.owner == PlayerId(2) && u.archetype.role.is_strike_aircraft() && u.airstrike_stage == 1),
             "Multi-slot Hardcore AI must call off-map CAS airstrike against fortified leader cluster"
+        );
+    }
+
+    #[test]
+    fn hardcore_ai_never_freezes_on_los_blocked_attack_target_retrofits_aps_and_buys_mbts() {
+        let base = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../data/nations");
+        let nations = crate::nation::NationCatalog::load_from_dir(&base).expect("5 nations");
+        let mut map = MapData::flat(812, 4096.0, 65, 128, 10.0);
+        // Place a tall building directly between RUS T-90A (2400, 2048) and DEU Leopard (1800, 2048).
+        map.buildings.push(Building {
+            kind: BuildingKind::AltstadtRowhouse,
+            pos: [2100.0, 10.0, 2048.0],
+            yaw: 0.0,
+            size: [40.0, 28.0, 200.0],
+            max_garrison_squads: 2,
+            wall_color: [0.8, 0.78, 0.74],
+            roof_color: [0.6, 0.25, 0.2],
+        });
+        let grid = BuildingGrid::build(&map);
+
+        let rules = crate::sim_types::MatchRules {
+            scale: BattleScale::Medium,
+            mission_mode: MissionMode::Conquest,
+            enable_bp_economy: true,
+            ..Default::default()
+        };
+        let mut s0 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(0), NationId::Germany, 0);
+        s0.active = true;
+        s0.is_ai = false;
+        let mut s1 = crate::sim_types::PlayerSlotConfig::empty(PlayerId(1), NationId::Russia, 1);
+        s1.active = true;
+        s1.is_ai = true;
+        s1.ai_difficulty = AiDifficulty::Hardcore;
+
+        let mut w = SimWorld::new_multiplayer_battle_full(&map, PlayerId(0), nations.clone(), rules, &[s0, s1]);
+        w.units.clear();
+
+        let deu_cfg = nations.get(NationId::Germany);
+        let rus_cfg = nations.get(NationId::Russia);
+        let leo_arch = deu_cfg.units.iter().find(|u| u.role == UnitRole::MainBattleTank).unwrap().clone();
+        let t90_arch = rus_cfg.units.iter().find(|u| u.role == UnitRole::MainBattleTank).unwrap().clone();
+
+        let leo_id = w.spawn_unit_for_player(&map, PlatoonId(1), PlayerId(0), NationId::Germany, leo_arch, "Leo-1".to_string(), [1800.0, 2048.0], std::f32::consts::FRAC_PI_2);
+        let t90_id = w.spawn_unit_for_player(&map, PlatoonId(2), PlayerId(1), NationId::Russia, t90_arch, "T90-1".to_string(), [2400.0, 2048.0], -std::f32::consts::FRAC_PI_2);
+        if let Some(l) = w.find_unit_mut(leo_id) {
+            l.spotted_mask = 0x0F;
+        }
+        if let Some(t) = w.find_unit_mut(t90_id) {
+            t.aps_charges = 0;
+            t.smoke_charges = 0;
+            t.order = UnitOrder::AttackTarget { target: leo_id };
+        }
+
+        // 1. Multi-slot ai_buy_upgrade must retrofit existing tanks with APS + smoke.
+        w.players[1].cp = 400.0;
+        assert!(w.ai_buy_upgrade(PlayerId(1), NationId::Russia, TechUpgradeId::DoctrineArmorAps));
+        let t90_aps = w.find_unit(t90_id).unwrap();
+        assert!(t90_aps.aps_charges >= 3, "APS retrofit must grant >= 3 charges");
+        assert!(t90_aps.smoke_charges >= 2, "APS retrofit must grant >= 2 smoke charges");
+
+        // 2. LOS-blocked AttackTarget must be canceled so the T-90A does NOT freeze like a statue.
+        w.sim_time_sec = 30.0;
+        w.players[1].cp = 0.0;
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hardcore, &map, &grid);
+        assert!(
+            !matches!(
+                w.find_unit(t90_id).unwrap().order,
+                UnitOrder::AttackTarget { .. }
+            ),
+            "Hardcore AI must cancel LOS-blocked AttackTarget instead of freezing, got {:?}",
+            w.find_unit(t90_id).unwrap().order
+        );
+
+        // 3. With Tier 1-3 & doctrines unlocked, 0 MBTs, 0 Recon, and enough CP, Hardcore AI buys an MBT over Recon.
+        w.units.retain(|u| u.owner != PlayerId(1));
+        w.players[1].tech.unlocked.push(TechUpgradeId::UnlockTier2);
+        w.players[1].tech.unlocked.push(TechUpgradeId::UnlockTier3);
+        w.players[1].tech.unlocked.push(TechUpgradeId::DoctrinePrecisionArty);
+        w.players[1].tech.unlocked.push(TechUpgradeId::DoctrineReconDrone);
+        w.players[1].cp = 350.0;
+        w.players[1].last_ai_econ = -60.0;
+        w.players[1].drone_cooldown = 60.0;
+        w.run_tactical_ai(PlayerId(1), NationId::Russia, AiDifficulty::Hardcore, &map, &grid);
+        assert!(
+            w.units.iter().any(|u| u.alive && u.owner == PlayerId(1) && u.archetype.role == UnitRole::MainBattleTank),
+            "Hardcore AI with 0 MBTs and 0 Recon must prioritize buying an MBT over Recon"
         );
     }
 }

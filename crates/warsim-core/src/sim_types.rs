@@ -1111,6 +1111,8 @@ pub struct SimUnit {
     pub player_override: bool,
     #[serde(default)]
     pub spotted_mask: u8,
+    #[serde(default)]
+    pub spotted_timers: [f32; MAX_PLAYERS],
 }
 
 impl SimUnit {

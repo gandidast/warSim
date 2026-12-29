@@ -105,8 +105,8 @@ pub fn check_los_damaged(
     let steps = (dist / step_m).ceil() as usize;
     let inv_steps = 1.0 / steps as f32;
 
-    // Dense forest blocks LOS after ~45m cumulative canopy depth.
-    const MAX_FOREST_DEPTH: f32 = 45.0;
+    // Dense forest blocks LOS after ~46m cumulative canopy depth with a smooth edge ramp.
+    const MAX_FOREST_DEPTH: f32 = 46.0;
     const CANOPY_HEIGHT_M: f32 = 16.0;
     let mut forest_accum = 0.0f32;
     let seg_len = dist * inv_steps;
@@ -140,7 +140,8 @@ pub fn check_los_damaged(
         // Accumulate forest canopy attenuation if ray passes through tree crown height.
         if y <= ground_y + CANOPY_HEIGHT_M {
             let density = map.sample_forest_density(x, z);
-            if density > 0.12 {
+            if density > 0.08 {
+                let eff_d = ((density - 0.08) / 0.92).clamp(0.0, 1.0);
                 // Stronger attenuation in lower-to-mid canopy.
                 let height_above = (y - ground_y).max(0.0);
                 let vertical_factor = if height_above < 11.0 {
@@ -148,7 +149,7 @@ pub fn check_los_damaged(
                 } else {
                     1.0 - (height_above - 11.0) / (CANOPY_HEIGHT_M - 11.0)
                 };
-                forest_accum += seg_len * density * vertical_factor;
+                forest_accum += seg_len * eff_d * vertical_factor;
                 if forest_accum >= MAX_FOREST_DEPTH {
                     return LosResult::Blocked;
                 }
@@ -156,8 +157,8 @@ pub fn check_los_damaged(
         }
     }
 
-    if forest_accum > 2.5 {
-        let vis = (1.0 - forest_accum / MAX_FOREST_DEPTH).clamp(0.1, 0.99);
+    if forest_accum > 1.5 {
+        let vis = (1.0 - (forest_accum / MAX_FOREST_DEPTH).powf(0.88)).clamp(0.10, 0.99);
         LosResult::Obscured(vis)
     } else {
         LosResult::Clear
@@ -229,36 +230,38 @@ pub fn compute_los_field(
         values.extend_from_slice(&r);
     }
 
-    // Separable 3-tap spatial smoothing ([0.25, 0.5, 0.25]) strictly among inside-circle pixels
-    // so diagonal ridge & building LOS shadows read smoothly instead of blocky pixels.
+    // Two passes of separable 3-tap spatial smoothing ([0.25, 0.5, 0.25]) strictly among
+    // inside-circle pixels so ridge, forest & building LOS edges read softly and organically.
     let ri = res as usize;
     let mut tmp = values.clone();
-    for iz in 0..ri {
-        let row_off = iz * ri;
-        for ix in 1..(ri - 1) {
-            let c = values[row_off + ix];
-            if c == 0 {
-                continue;
+    for _pass in 0..2 {
+        for iz in 0..ri {
+            let row_off = iz * ri;
+            for ix in 1..(ri - 1) {
+                let c = values[row_off + ix];
+                if c == 0 {
+                    continue;
+                }
+                let l = values[row_off + ix - 1];
+                let r = values[row_off + ix + 1];
+                let lv = if l == 0 { c as f32 } else { l as f32 };
+                let rv = if r == 0 { c as f32 } else { r as f32 };
+                tmp[row_off + ix] = (lv * 0.25 + c as f32 * 0.5 + rv * 0.25).round() as u8;
             }
-            let l = values[row_off + ix - 1];
-            let r = values[row_off + ix + 1];
-            let lv = if l == 0 { c as f32 } else { l as f32 };
-            let rv = if r == 0 { c as f32 } else { r as f32 };
-            tmp[row_off + ix] = (lv * 0.25 + c as f32 * 0.5 + rv * 0.25).round() as u8;
         }
-    }
-    for iz in 1..(ri - 1) {
-        let row_off = iz * ri;
-        for ix in 0..ri {
-            let c = tmp[row_off + ix];
-            if c == 0 {
-                continue;
+        for iz in 1..(ri - 1) {
+            let row_off = iz * ri;
+            for ix in 0..ri {
+                let c = tmp[row_off + ix];
+                if c == 0 {
+                    continue;
+                }
+                let u = tmp[(iz - 1) * ri + ix];
+                let d = tmp[(iz + 1) * ri + ix];
+                let uv = if u == 0 { c as f32 } else { u as f32 };
+                let dv = if d == 0 { c as f32 } else { d as f32 };
+                values[row_off + ix] = (uv * 0.25 + c as f32 * 0.5 + dv * 0.25).round() as u8;
             }
-            let u = tmp[(iz - 1) * ri + ix];
-            let d = tmp[(iz + 1) * ri + ix];
-            let uv = if u == 0 { c as f32 } else { u as f32 };
-            let dv = if d == 0 { c as f32 } else { d as f32 };
-            values[row_off + ix] = (uv * 0.25 + c as f32 * 0.5 + dv * 0.25).round() as u8;
         }
     }
 

@@ -4316,6 +4316,7 @@ impl SimWorld {
             afterburner: if archetype.role.is_aircraft() { 0.45 } else { 0.0 },
             player_override: false,
             spotted_mask: 0,
+            spotted_timers: [0.0; MAX_PLAYERS],
             archetype,
         };
         self.units.push(unit);
@@ -5631,11 +5632,27 @@ impl SimWorld {
         }
         *self.cp_mut(nation) -= cost;
         self.tech_mut(nation).unlocked.push(upg);
+        self.apply_doctrine_unit_bonuses(PlayerId(0), nation, upg);
 
+        self.log_event(
+            Some(nation),
+            format!("{} erforscht: {}!", nation_code(nation), upg.label_de()),
+        );
+        true
+    }
+
+    pub(crate) fn apply_doctrine_unit_bonuses(
+        &mut self,
+        owner: PlayerId,
+        nation: NationId,
+        upg: TechUpgradeId,
+    ) {
+        let is_mp = self.is_multiplayer;
         match upg {
             TechUpgradeId::DoctrineArmorAps => {
                 for u in &mut self.units {
-                    if u.nation == nation && u.alive {
+                    let mine = if is_mp { u.owner == owner } else { u.nation == nation };
+                    if mine && u.alive {
                         if matches!(
                             u.archetype.role,
                             UnitRole::MainBattleTank | UnitRole::InfantryFightingVehicle
@@ -5653,7 +5670,8 @@ impl SimWorld {
             }
             TechUpgradeId::DoctrineAmbushCamo | TechUpgradeId::DoctrineFieldEngineers => {
                 for u in &mut self.units {
-                    if u.nation == nation
+                    let mine = if is_mp { u.owner == owner } else { u.nation == nation };
+                    if mine
                         && u.alive
                         && matches!(
                             u.archetype.role,
@@ -5666,12 +5684,6 @@ impl SimWorld {
             }
             _ => {}
         }
-
-        self.log_event(
-            Some(nation),
-            format!("{} erforscht: {}!", nation_code(nation), upg.label_de()),
-        );
-        true
     }
 
     pub fn call_recon_drone(
@@ -6976,7 +6988,7 @@ impl SimWorld {
                     if self.prep_time_remaining > 0.0 && team != 0 {
                         continue;
                     }
-                    self.run_tactical_ai(pid, nation, diff, map);
+                    self.run_tactical_ai(pid, nation, diff, map, building_grid);
                 }
             }
         } else {
@@ -6987,14 +6999,14 @@ impl SimWorld {
                 let diff = self.ai_difficulty_override[0].unwrap_or(base_diff);
                 self.ai_next_think[0] = diff.ai_interval_sec();
                 if !(self.prep_time_remaining > 0.0 && enemy_nation == s0) {
-                    self.run_tactical_ai(PlayerId(0), s0, diff, map);
+                    self.run_tactical_ai(PlayerId(0), s0, diff, map, building_grid);
                 }
             }
             if self.ai_enabled_rus && self.ai_next_think[1] <= 0.0 {
                 let diff = self.ai_difficulty_override[1].unwrap_or(base_diff);
                 self.ai_next_think[1] = diff.ai_interval_sec();
                 if !(self.prep_time_remaining > 0.0 && enemy_nation == s1) {
-                    self.run_tactical_ai(PlayerId(1), s1, diff, map);
+                    self.run_tactical_ai(PlayerId(1), s1, diff, map, building_grid);
                 }
             }
         }
@@ -7778,6 +7790,9 @@ impl SimWorld {
             let prev_e = u.spotted_by_enemy;
             u.spotted_by_player = (u.spotted_by_player - dt).max(0.0);
             u.spotted_by_enemy = (u.spotted_by_enemy - dt).max(0.0);
+            for st in &mut u.spotted_timers {
+                *st = (*st - dt).max(0.0);
+            }
 
             if u.nation != self.player_nation && prev_p > 0.0 && u.spotted_by_player <= 0.0 {
                 u.last_known_pos = Some(u.pos);
@@ -7949,9 +7964,9 @@ impl SimWorld {
             };
             let fire_sig_add = if t.firing_reveal_timer > 0.0 {
                 match t.archetype.role {
-                    UnitRole::MainBattleTank | UnitRole::SelfPropelledArtillery => 0.72,
-                    UnitRole::LineInfantry => 0.30,
-                    _ => 0.46,
+                    UnitRole::MainBattleTank | UnitRole::SelfPropelledArtillery => 0.92,
+                    UnitRole::LineInfantry => 0.42,
+                    _ => 0.72,
                 }
             } else {
                 0.0
@@ -8029,12 +8044,18 @@ impl SimWorld {
                 match check_los_damaged(map, building_grid, &self.building_hp, o_eye, t_eye) {
                     LosResult::Blocked => continue,
                     LosResult::Obscured(vis) => {
-                        let therm_vis = if o.archetype.has_thermal {
+                        let base_vis = if o.archetype.has_thermal {
                             (vis * 1.25).min(1.0)
                         } else {
                             vis
                         };
-                        if d > max_detect * therm_vis.max(0.22) {
+                        let eff_vis = if t.firing_reveal_timer > 0.0 {
+                            let floor_vis = if o.archetype.has_thermal { 0.72 } else { 0.48 };
+                            base_vis.max(floor_vis)
+                        } else {
+                            base_vis.max(0.22)
+                        };
+                        if d > max_detect * eff_vis {
                             continue;
                         }
                     }
@@ -8048,37 +8069,75 @@ impl SimWorld {
         let local_bit = 1u8 << (local_team & 7);
         for i in 0..count {
             let new_bits = spotted_masks[i];
-            if new_bits != 0 {
-                self.units[i].spotted_mask |= new_bits;
-            }
             let u_team = self.player_team(self.units[i].owner);
             let u_is_ally = u_team == local_team;
-            if (new_bits & local_bit) != 0 {
-                self.units[i].spotted_by_player = 0.75;
-                if !u_is_ally {
-                    self.units[i].last_known_pos = None;
-                    self.units[i].last_known_timer = 0.0;
-                }
-            }
-            let enemy_bits = new_bits & !(1u8 << (u_team & 7));
-            if enemy_bits != 0 && (u_is_ally || !self.is_multiplayer) {
-                self.units[i].spotted_by_enemy = 0.75;
-                if u_is_ally {
-                    self.units[i].last_known_pos = None;
-                    self.units[i].last_known_timer = 0.0;
-                }
-            }
-            // Decay stale bits when legacy timers expire in 2-player mode.
-            if self.units[i].spotted_by_player <= 0.0 && (new_bits & local_bit) == 0 {
-                self.units[i].spotted_mask &= !local_bit;
-            }
-            if !self.is_multiplayer && self.units[i].spotted_by_enemy <= 0.0 && enemy_bits == 0 {
-                let opp_bit = 1u8 << ((1 - local_team) & 7);
-                self.units[i].spotted_mask &= !opp_bit;
-            }
+            let is_firing = self.units[i].firing_reveal_timer > 0.0;
             if self.is_multiplayer {
-                // In MP, refresh mask cleanly each spotting sweep (0.25s).
-                self.units[i].spotted_mask = new_bits;
+                let dur = if is_firing { 2.6 } else { 1.4 };
+                for tm in 0..MAX_PLAYERS {
+                    let bit = 1u8 << (tm & 7);
+                    if (new_bits & bit) != 0 {
+                        self.units[i].spotted_timers[tm] =
+                            self.units[i].spotted_timers[tm].max(dur);
+                        self.units[i].spotted_mask |= bit;
+                    } else if self.units[i].spotted_timers[tm] > 0.0 {
+                        self.units[i].spotted_mask |= bit;
+                    } else {
+                        if tm == local_team as usize
+                            && !u_is_ally
+                            && (self.units[i].spotted_mask & bit) != 0
+                        {
+                            self.units[i].last_known_pos = Some(self.units[i].pos);
+                            self.units[i].last_known_timer = 18.0;
+                        }
+                        self.units[i].spotted_mask &= !bit;
+                    }
+                }
+                if (new_bits & local_bit) != 0 {
+                    self.units[i].spotted_by_player =
+                        self.units[i].spotted_by_player.max(dur);
+                    if !u_is_ally {
+                        self.units[i].last_known_pos = None;
+                        self.units[i].last_known_timer = 0.0;
+                    }
+                }
+                let enemy_bits = new_bits & !(1u8 << (u_team & 7));
+                if enemy_bits != 0 && u_is_ally {
+                    self.units[i].spotted_by_enemy =
+                        self.units[i].spotted_by_enemy.max(dur);
+                    self.units[i].last_known_pos = None;
+                    self.units[i].last_known_timer = 0.0;
+                }
+            } else {
+                let dur = if is_firing { 2.2 } else { 1.25 };
+                if new_bits != 0 {
+                    self.units[i].spotted_mask |= new_bits;
+                }
+                if (new_bits & local_bit) != 0 {
+                    self.units[i].spotted_by_player =
+                        self.units[i].spotted_by_player.max(dur);
+                    if !u_is_ally {
+                        self.units[i].last_known_pos = None;
+                        self.units[i].last_known_timer = 0.0;
+                    }
+                }
+                let enemy_bits = new_bits & !(1u8 << (u_team & 7));
+                if enemy_bits != 0 {
+                    self.units[i].spotted_by_enemy =
+                        self.units[i].spotted_by_enemy.max(dur);
+                    if u_is_ally {
+                        self.units[i].last_known_pos = None;
+                        self.units[i].last_known_timer = 0.0;
+                    }
+                }
+                // Decay stale bits when legacy timers expire in 2-player mode.
+                if self.units[i].spotted_by_player <= 0.0 && (new_bits & local_bit) == 0 {
+                    self.units[i].spotted_mask &= !local_bit;
+                }
+                if self.units[i].spotted_by_enemy <= 0.0 && enemy_bits == 0 {
+                    let opp_bit = 1u8 << ((1 - local_team) & 7);
+                    self.units[i].spotted_mask &= !opp_bit;
+                }
             }
         }
     }
@@ -8803,7 +8862,7 @@ impl SimWorld {
     // Movement, Separation, Mounting & Garrison Arrival
     // -----------------------------------------------------------------------
 
-    fn update_movement(&mut self, dt: f32, map: &MapData, _building_grid: &BuildingGrid) {
+    fn update_movement(&mut self, dt: f32, map: &MapData, building_grid: &BuildingGrid) {
         let count = self.units.len();
         // Snapshot positions for deterministic soft separation and transport tracking.
         let snap_pos: Vec<[f32; 3]> = self.units.iter().map(|u| u.pos).collect();
@@ -9382,22 +9441,56 @@ impl SimWorld {
                 }
                 UnitOrder::AttackTarget { target } => {
                     if let Some(ti) = self.find_unit_idx(target) {
-                        if !self.units[ti].alive {
+                        let my_owner = self.units[i].owner;
+                        let my_nation = self.units[i].nation;
+                        let t_xz = [snap_pos[ti][0], snap_pos[ti][2]];
+                        let d = dist_xz(cur_xz, t_xz);
+                        let spotted_ok = if self.is_multiplayer {
+                            self.units[ti].is_spotted_for_team(
+                                self.player_team(my_owner),
+                                self.player_team(self.units[ti].owner),
+                            )
+                        } else {
+                            self.units[ti].is_spotted_for(my_nation, self.player_nation)
+                        };
+                        if !self.units[ti].alive
+                            || self.units[ti].is_embarked()
+                            || (!spotted_ok && d > 110.0)
+                        {
                             self.units[i].order = UnitOrder::Idle;
                             self.units[i].player_override = false;
                             self.units[i].current_target = None;
                             self.units[i].waypoints.clear();
                             continue;
                         }
-                        let t_xz = [snap_pos[ti][0], snap_pos[ti][2]];
-                        let d = dist_xz(cur_xz, t_xz);
                         let eff_r = self.units[i]
                             .archetype
                             .weapon_range_m
                             .max(self.units[i].archetype.secondary_atgm_range_m);
-                        if d > eff_r * 0.90 && self.units[i].waypoints.is_empty() {
+                        let has_los = if self.units[i].archetype.is_indirect {
+                            true
+                        } else {
+                            let s_eye = unit_eye_pos(&self.units[i], snap_pos[ti], map);
+                            let t_eye = unit_eye_pos(&self.units[ti], snap_pos[i], map);
+                            if self.is_blocked_by_smoke(s_eye, t_eye) {
+                                false
+                            } else {
+                                match check_los_damaged(
+                                    map,
+                                    building_grid,
+                                    &self.building_hp,
+                                    s_eye,
+                                    t_eye,
+                                ) {
+                                    LosResult::Clear => true,
+                                    LosResult::Obscured(vis) => vis >= 0.28,
+                                    LosResult::Blocked => false,
+                                }
+                            }
+                        };
+                        if (!has_los || d > eff_r * 0.90) && self.units[i].waypoints.is_empty() {
                             repaths.push((i, t_xz, nav_mode));
-                        } else if d <= eff_r * 0.85 {
+                        } else if d <= eff_r * 0.85 && has_los {
                             self.units[i].waypoints.clear();
                         }
                     } else {
@@ -10159,14 +10252,19 @@ impl SimWorld {
 
             // Pick target: respect explicit AttackTarget if valid, else best spotted threat (respecting ROE!).
             let my_fire_rule = self.units[i].fire_rule;
-            let my_spotted_by_enemy = self.units[i].is_spotted_for(self.enemy_nation_of(my_nation), player_nation);
+            let my_spotted_by_enemy = if self.is_multiplayer {
+                let my_team = self.player_team(my_owner);
+                (self.units[i].spotted_mask & !(1u8 << (my_team & 7))) != 0
+            } else {
+                self.units[i].is_spotted_for(self.enemy_nation_of(my_nation), player_nation)
+            };
             let mut chosen_idx: Option<usize> = None;
             let mut chosen_use_atgm = false;
 
             if let UnitOrder::AttackTarget { target: tid } = order {
                 if let Some(ti) = self.find_unit_idx(tid) {
                     if let Some((use_atgm, _)) =
-                        self.can_engage(i, ti, map, building_grid, my_nation, player_nation, false)
+                        self.can_engage(i, ti, map, building_grid, my_nation, player_nation, true)
                     {
                         chosen_idx = Some(ti);
                         chosen_use_atgm = use_atgm;
@@ -10337,7 +10435,7 @@ impl SimWorld {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn can_engage(
+    pub(crate) fn can_engage(
         &self,
         si: usize,
         ti: usize,
@@ -10437,10 +10535,22 @@ impl SimWorld {
             if self.is_blocked_by_smoke(s_eye, t_eye) {
                 return None;
             }
-            if check_los_damaged(map, building_grid, &self.building_hp, s_eye, t_eye)
-                == LosResult::Blocked
-            {
-                return None;
+            match check_los_damaged(map, building_grid, &self.building_hp, s_eye, t_eye) {
+                LosResult::Blocked => return None,
+                LosResult::Obscured(vis) => {
+                    if vis < 0.28 {
+                        return None;
+                    }
+                    if vis < 0.80 {
+                        let eff_scale = (0.50 + 0.50 * vis).clamp(0.60, 1.0);
+                        let max_r =
+                            arch.weapon_range_m.max(arch.secondary_atgm_range_m) * aa_mult;
+                        if d > max_r * eff_scale {
+                            return None;
+                        }
+                    }
+                }
+                LosResult::Clear => {}
             }
         }
 
@@ -10703,6 +10813,54 @@ impl SimWorld {
                 duration: 0.22,
                 kind: ExplosionKind::MuzzleFlash,
             });
+        }
+
+        // Direct-fire muzzle-flash reveal so victims are not shot by invisible ghosts.
+        if matches!(
+            shot.kind,
+            ProjectileKind::Apfsds
+                | ProjectileKind::Atgm
+                | ProjectileKind::Autocannon
+                | ProjectileKind::SmallArms
+                | ProjectileKind::AaTracer
+                | ProjectileKind::SamMissile
+        ) {
+            if let Some(ti) = shot.target_idx
+                && ti < self.units.len()
+                && !self.is_blocked_by_smoke(muzzle, target)
+            {
+                let victim_owner = self.units[ti].owner;
+                let victim_nation = self.units[ti].nation;
+                let victim_team = self.player_team(victim_owner);
+                let shooter_pos = self.units[shot.shooter_idx].pos;
+                let flash_range = if self.units[shot.shooter_idx].archetype.role.is_infantry() {
+                    650.0
+                } else {
+                    2200.0
+                };
+                let d_st = dist_xz_3d(shooter_pos, self.units[ti].pos);
+                let local_team = self.player_team(self.local_player_id);
+                if d_st <= flash_range {
+                    let su = &mut self.units[shot.shooter_idx];
+                    let v_bit = 1u8 << (victim_team & 7);
+                    su.spotted_mask |= v_bit;
+                    su.spotted_timers[(victim_team as usize) % MAX_PLAYERS] =
+                        su.spotted_timers[(victim_team as usize) % MAX_PLAYERS].max(2.2);
+                    if victim_team == local_team {
+                        su.spotted_by_player = su.spotted_by_player.max(2.2);
+                        su.last_known_pos = None;
+                        su.last_known_timer = 0.0;
+                    } else if !self.is_multiplayer && victim_nation != self.player_nation {
+                        su.spotted_by_enemy = su.spotted_by_enemy.max(2.2);
+                    }
+                } else if victim_team == local_team {
+                    let su = &mut self.units[shot.shooter_idx];
+                    if su.spotted_by_player <= 0.0 {
+                        su.last_known_pos = Some(shooter_pos);
+                        su.last_known_timer = su.last_known_timer.max(14.0);
+                    }
+                }
+            }
         }
 
         let id = self.alloc_proj_id();
@@ -12626,44 +12784,7 @@ impl SimWorld {
                                 self.tech_mut(sender_nation).unlocked.push(*upg);
                             }
                         }
-                        match upg {
-                            TechUpgradeId::DoctrineArmorAps => {
-                                for u in &mut self.units {
-                                    if u.owner == sender && u.alive {
-                                        if matches!(
-                                            u.archetype.role,
-                                            UnitRole::MainBattleTank
-                                                | UnitRole::InfantryFightingVehicle
-                                        ) {
-                                            u.aps_charges = u.aps_charges.max(3);
-                                        }
-                                        if !u.archetype.role.is_infantry()
-                                            && !u.archetype.role.is_air()
-                                            && !u.archetype.role.is_logistics()
-                                        {
-                                            u.smoke_charges = u.smoke_charges.saturating_add(2);
-                                        }
-                                    }
-                                }
-                            }
-                            TechUpgradeId::DoctrineAmbushCamo
-                            | TechUpgradeId::DoctrineFieldEngineers => {
-                                for u in &mut self.units {
-                                    if u.owner == sender
-                                        && u.alive
-                                        && matches!(
-                                            u.archetype.role,
-                                            UnitRole::LineInfantry
-                                                | UnitRole::Recon
-                                                | UnitRole::Logistics
-                                        )
-                                    {
-                                        u.mine_kits = u.mine_kits.saturating_add(1).min(3);
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
+                        self.apply_doctrine_unit_bonuses(sender, sender_nation, *upg);
                         self.log_event(
                             Some(sender_nation),
                             format!("{} erforscht: {}!", ps.name, upg.label_de()),
@@ -13105,6 +13226,7 @@ impl SimWorld {
                 bank_angle: nu.bank_angle,
                 afterburner: nu.afterburner,
                 player_override: nu.player_override,
+                spotted_timers: [0.0; MAX_PLAYERS],
             });
         }
         self.units = rebuilt;
@@ -13322,6 +13444,8 @@ fn classify_primary_projectile(arch: &UnitArchetype) -> ProjectileKind {
         ProjectileKind::AaTracer
     } else if arch.role.is_infantry() {
         ProjectileKind::SmallArms
+    } else if arch.role == UnitRole::AtgmTeam {
+        ProjectileKind::Atgm
     } else if arch.role == UnitRole::MainBattleTank
         || (arch.role == UnitRole::Recon && arch.penetration_mm >= 300.0)
     {
@@ -16771,6 +16895,122 @@ mod tests {
         assert!(
             hp_after <= 96.0,
             "P1's per-player PrecisionArty SMArt-155 top-attack must trigger (-20 HP), hp_after={hp_after}"
+        );
+    }
+
+    #[test]
+    fn atgm_team_fires_guided_atgm_and_direct_fire_reveals_shooter_without_breaking_silent_stealth() {
+        let (deu, rus) = load_test_nations();
+        let mut map = MapData::flat(77, 3000.0, 65, 300, 10.0);
+        // Thick forest strip between (1000, 1500) and (1100, 1500) for LOS obscurity check.
+        for iz in 147..153 {
+            for ix in 100..110 {
+                let idx = (iz * map.surface_res + ix) as usize;
+                map.terrain_kind[idx] = TerrainKind::ForestFloor;
+                map.forest_density[idx] = 250;
+            }
+        }
+        let grid = BuildingGrid::build(&map);
+        let mut w = SimWorld::empty(&map, NationId::Germany, deu, rus, 770, false, false);
+
+        // 1. AtgmTeam must fire guided ATGMs, not Autocannon.
+        let wiesel_arch = find_archetype(&w.deu_cfg, UnitRole::AtgmTeam);
+        assert_eq!(
+            classify_primary_projectile(&wiesel_arch),
+            ProjectileKind::Atgm,
+            "AtgmTeam primary projectile must be ProjectileKind::Atgm"
+        );
+
+        // 2. Direct-fire muzzle flash reveals unspotted enemy shooter to victim's team.
+        let leo_arch = find_archetype(&w.deu_cfg, UnitRole::MainBattleTank);
+        let t90_arch = find_archetype(&w.rus_cfg, UnitRole::MainBattleTank);
+        let leo_id = w.spawn_unit(
+            &map,
+            PlatoonId(1),
+            NationId::Germany,
+            leo_arch,
+            "Leo-1".to_string(),
+            [1500.0, 2200.0],
+            PI * 0.5,
+        );
+        let t90_id = w.spawn_unit(
+            &map,
+            PlatoonId(2),
+            NationId::Russia,
+            t90_arch,
+            "T90-1".to_string(),
+            [2400.0, 2200.0],
+            -PI * 0.5,
+        );
+        let ti = w.find_unit_idx(leo_id).unwrap();
+        let si = w.find_unit_idx(t90_id).unwrap();
+        let target_pos = w.units[ti].pos;
+        w.spawn_projectile(
+            PendingShot {
+                shooter_idx: si,
+                target_idx: Some(ti),
+                target_pos: [target_pos[0], target_pos[1] + 1.4, target_pos[2]],
+                kind: ProjectileKind::Apfsds,
+                use_atgm: false,
+                morale_state: MoraleState::Steady,
+                ambush_bonus: false,
+            },
+            &map,
+        );
+        let shooter_after = w.find_unit(t90_id).unwrap();
+        assert!(
+            shooter_after.spotted_by_player >= 2.0,
+            "Direct-fire muzzle flash must reveal enemy shooter to player (got {})",
+            shooter_after.spotted_by_player
+        );
+        assert!(
+            (shooter_after.spotted_mask & 1) != 0,
+            "Direct-fire muzzle flash must set team 0 spotted_mask bit"
+        );
+
+        // 3. Silent unit in dense forest remains unspotted and cannot shoot through thick canopy (vis < 0.28).
+        let stealth_w = w.spawn_unit(
+            &map,
+            PlatoonId(3),
+            NationId::Germany,
+            wiesel_arch,
+            "Wiesel-S".to_string(),
+            [950.0, 1500.0],
+            PI * 0.5,
+        );
+        let probe_t90 = w.spawn_unit(
+            &map,
+            PlatoonId(4),
+            NationId::Russia,
+            find_archetype(&w.rus_cfg, UnitRole::MainBattleTank),
+            "T90-P".to_string(),
+            [1150.0, 1500.0],
+            -PI * 0.5,
+        );
+        w.find_unit_mut(stealth_w).unwrap().fire_rule = FireRule::HoldFire;
+        w.find_unit_mut(stealth_w).unwrap().stationary_sec = 6.0;
+        w.find_unit_mut(probe_t90).unwrap().spotted_by_player = 5.0;
+        w.find_unit_mut(probe_t90).unwrap().spotted_mask = 0x0F;
+        w.update_spotting(&map, &grid);
+        assert_eq!(
+            w.find_unit(stealth_w).unwrap().spotted_by_enemy,
+            0.0,
+            "Silent unit behind thick forest must stay hidden"
+        );
+        let sw_idx = w.find_unit_idx(stealth_w).unwrap();
+        let pt_idx = w.find_unit_idx(probe_t90).unwrap();
+        assert!(
+            w.can_engage(
+                sw_idx,
+                pt_idx,
+                &map,
+                &grid,
+                NationId::Germany,
+                NationId::Germany,
+                true
+            )
+            .is_none(),
+            "Thick forest canopy (100m, Blocked/Obscured < 0.28) must block direct-fire can_engage"
         );
     }
 }
