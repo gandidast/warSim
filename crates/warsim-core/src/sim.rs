@@ -22,9 +22,9 @@ use crate::sim_types::{
 use crate::map::HomebaseSite;
 
 const NAV_GRID_RES: usize = 512;
-const ASTAR_MAX_EXPANDED: usize = 36000;
+const ASTAR_MAX_EXPANDED: usize = 64000;
 const BGRID_DIM: usize = 64;
-const HEURISTIC_WEIGHT: f32 = 1.12;
+const HEURISTIC_WEIGHT: f32 = 1.18;
 const SPOTTING_INTERVAL_SEC: f32 = 0.25;
 const SUPPLY_INTERVAL_SEC: f32 = 0.5;
 const COMMANDER_INTERVAL_SEC: f32 = 1.2;
@@ -126,6 +126,7 @@ pub struct NavGrid {
     bridges: Vec<BridgeNav>,
     building_cell_size: f32,
     building_cells: Vec<Vec<usize>>,
+    building_obbs: Vec<([f32; 2], [f32; 2], f32)>,
     indexed_building_count: usize,
 }
 
@@ -141,8 +142,10 @@ impl NavGrid {
         // Build fast 64×64 spatial index for building OBB overlap & collision queries.
         let building_cell_size = (size_m / BGRID_DIM as f32).max(1.0);
         let mut building_cells = vec![Vec::new(); BGRID_DIM * BGRID_DIM];
+        let mut building_obbs = Vec::with_capacity(map.buildings.len());
         let idx_pad = 2.6f32;
         for (bi, b) in map.buildings.iter().enumerate() {
+            building_obbs.push(([b.pos[0], b.pos[2]], [b.size[0] * 0.5, b.size[2] * 0.5], b.yaw));
             let half = b.aabb_half_extents_xz();
             let min_cx = ((b.pos[0] - half[0] - idx_pad) / building_cell_size)
                 .floor()
@@ -213,7 +216,13 @@ impl NavGrid {
                 let n = map.sample_normal(x, z);
                 let ny = n[1].clamp(0.001, 1.0);
                 let slope = (n[0] * n[0] + n[2] * n[2]).sqrt() / ny;
-                if slope > 0.48 {
+                let on_road = road_mask > 24
+                    || matches!(
+                        terrain,
+                        TerrainKind::AsphaltRoad | TerrainKind::DirtTrack | TerrainKind::BridgeDeck
+                    );
+                let max_veh_slope = if on_road { 0.95 } else { 0.48 };
+                if slope > max_veh_slope {
                     vc = f32::INFINITY;
                 } else if slope > 0.25 && vc.is_finite() {
                     vc *= 1.0 + (slope - 0.25) * 1.4;
@@ -305,8 +314,8 @@ impl NavGrid {
             }
         }
 
-        // (c) Strict map.buildings OBBs (pad = 0.9 for vehicles -> INFINITY!).
-        let veh_pad = 0.9f32;
+        // (c) Strict map.buildings OBBs (pad = VEHICLE_BUILDING_PAD_M so A* matches hard collision!).
+        let veh_pad = VEHICLE_BUILDING_PAD_M;
         for b in &map.buildings {
             let half = b.aabb_half_extents_xz();
             let min_cx = ((b.pos[0] - half[0] - veh_pad) / cell_size)
@@ -339,7 +348,7 @@ impl NavGrid {
             }
         }
 
-        // (d) Narrow road centerlines ONLY on cells where NO building OBB overlaps (pad = 0.2).
+        // (d) Narrow road centerlines ONLY on cells where NO building OBB overlaps (pad = 1.4).
         for road in &map.roads {
             let half_w = (road.width * 0.35).min(3.2);
             let r_cost = if road.is_asphalt { 0.48 } else { 0.72 };
@@ -377,14 +386,14 @@ impl NavGrid {
                             &map.buildings,
                             cell_x,
                             cell_z,
-                            0.2,
+                            VEHICLE_BUILDING_PAD_M,
                         ) || bgrid_overlaps_xz(
                             &building_cells,
                             building_cell_size,
                             &map.buildings,
                             x,
                             z,
-                            0.2,
+                            VEHICLE_BUILDING_PAD_M,
                         ) {
                             continue;
                         }
@@ -565,6 +574,7 @@ impl NavGrid {
             bridges: bridges_nav,
             building_cell_size,
             building_cells,
+            building_obbs,
             indexed_building_count,
         }
     }
@@ -664,6 +674,33 @@ impl NavGrid {
             .get(cz * self.res + cx)
             .copied()
             .unwrap_or(false)
+    }
+
+    #[inline]
+    fn any_building_obb_overlap(&self, x: f32, z: f32, pad: f32) -> bool {
+        if x < 0.0 || z < 0.0 || x >= self.size_m || z >= self.size_m {
+            return false;
+        }
+        let cx = (x / self.building_cell_size)
+            .floor()
+            .clamp(0.0, (BGRID_DIM - 1) as f32) as usize;
+        let cz = (z / self.building_cell_size)
+            .floor()
+            .clamp(0.0, (BGRID_DIM - 1) as f32) as usize;
+        for &bi in &self.building_cells[cz * BGRID_DIM + cx] {
+            if let Some(&(center, half, yaw)) = self.building_obbs.get(bi) {
+                let dx = x - center[0];
+                let dz = z - center[1];
+                let c = yaw.cos();
+                let s = yaw.sin();
+                let lx = dx * c - dz * s;
+                let lz = dx * s + dz * c;
+                if lx.abs() <= half[0] + pad && lz.abs() <= half[1] + pad {
+                    return true;
+                }
+            }
+        }
+        false
     }
 
     #[inline]
@@ -934,6 +971,56 @@ impl NavGrid {
             .map(|(nx, nz)| self.cell_center(nx, nz))
     }
 
+    pub fn nearest_safe_vehicle_xz(
+        &self,
+        map: &MapData,
+        temp_bridges: &[TempBridge],
+        xz: [f32; 2],
+        mode: NavMode,
+        max_radius_cells: usize,
+    ) -> Option<[f32; 2]> {
+        let (cx, cz) = self.cell_of(xz);
+        let r_i = max_radius_cells as i32;
+        let mut best: Option<([f32; 2], f32)> = None;
+        for dz in -r_i..=r_i {
+            for dx in -r_i..=r_i {
+                if dx * dx + dz * dz > r_i * r_i {
+                    continue;
+                }
+                let nx = cx as i32 + dx;
+                let nz = cz as i32 + dz;
+                if nx < 0 || nz < 0 || nx >= self.res as i32 || nz >= self.res as i32 {
+                    continue;
+                }
+                let pt = self.cell_center(nx as usize, nz as usize);
+                if !self.is_passable_mode(pt[0], pt[1], mode) {
+                    continue;
+                }
+                if mode != NavMode::Infantry {
+                    if self.any_building_overlaps_xz(map, pt[0], pt[1], VEHICLE_BUILDING_PAD_M) {
+                        continue;
+                    }
+                    let on_br = is_on_any_bridge_deck(map, temp_bridges, pt[0], pt[1]).is_some();
+                    if !on_br {
+                        let terrain_bad = if mode == NavMode::Amphibious {
+                            is_steep_cliff_only(map, pt[0], pt[1])
+                        } else {
+                            is_water_or_steep_cliff(map, pt[0], pt[1])
+                        };
+                        if terrain_bad {
+                            continue;
+                        }
+                    }
+                }
+                let d2 = (pt[0] - xz[0]).powi(2) + (pt[1] - xz[1]).powi(2);
+                if best.is_none_or(|(_, bd2)| d2 < bd2) {
+                    best = Some((pt, d2));
+                }
+            }
+        }
+        best.map(|(pt, _)| pt)
+    }
+
     #[inline]
     pub fn is_passable_xz_mode(&self, x: f32, z: f32, mode: NavMode) -> bool {
         self.is_passable_mode(x, z, mode)
@@ -1050,6 +1137,7 @@ impl NavGrid {
             if (ea_along - along_start) * dir_sign > 4.0
                 && fi > 0
                 && self.is_passable_xz(entry_app[0], entry_app[1], false)
+                && !self.any_building_obb_overlap(entry_app[0], entry_app[1], VEHICLE_BUILDING_PAD_M)
             {
                 gates.push(entry_app);
             }
@@ -1062,6 +1150,7 @@ impl NavGrid {
             if li + 1 < pts.len()
                 && (xb_along - along_start) * dir_sign > 4.0
                 && self.is_passable_xz(exit_app[0], exit_app[1], false)
+                && !self.any_building_obb_overlap(exit_app[0], exit_app[1], VEHICLE_BUILDING_PAD_M)
             {
                 gates.push(exit_app);
             }
@@ -1225,10 +1314,10 @@ impl NavGrid {
         let (raw_gx, raw_gz) = self.cell_of(goal_xz);
 
         let _is_infantry = mode == NavMode::Infantry;
-        let Some((sx, sz)) = self.nearest_passable_cell_mode(raw_sx, raw_sz, mode, 14) else {
+        let Some((sx, sz)) = self.nearest_passable_cell_mode(raw_sx, raw_sz, mode, 20) else {
             return (Vec::new(), false);
         };
-        let Some((gx, gz)) = self.nearest_passable_cell_mode(raw_gx, raw_gz, mode, 14) else {
+        let Some((gx, gz)) = self.nearest_passable_cell_mode(raw_gx, raw_gz, mode, 20) else {
             return (Vec::new(), false);
         };
 
@@ -1440,13 +1529,22 @@ impl NavGrid {
         let dx = b[0] - a[0];
         let dz = b[1] - a[1];
         let dist = (dx * dx + dz * dz).sqrt();
-        let step = (self.cell_size * 0.30).max(2.0);
+        let step = if mode != NavMode::Infantry {
+            (self.cell_size * 0.25).clamp(2.0, 3.0)
+        } else {
+            (self.cell_size * 0.30).max(2.0)
+        };
         let steps = (dist / step).ceil().max(1.0) as usize;
         for i in 1..steps {
             let t = i as f32 / steps as f32;
             let x = a[0] + dx * t;
             let z = a[1] + dz * t;
             if !self.is_passable_mode(x, z, mode) {
+                return false;
+            }
+            if mode != NavMode::Infantry
+                && self.any_building_obb_overlap(x, z, VEHICLE_BUILDING_PAD_M)
+            {
                 return false;
             }
         }
@@ -8888,7 +8986,7 @@ impl SimWorld {
         let mut mine_completions: Vec<(usize, [f32; 2])> = Vec::new();
         let mut bridge_completions: Vec<(usize, [f32; 2])> = Vec::new();
         let mut heli_unload_completions: Vec<(UnitId, Vec<UnitId>)> = Vec::new();
-        let mut repaths: Vec<(usize, [f32; 2], NavMode)> = Vec::new();
+        let mut repaths: Vec<(usize, [f32; 2], NavMode, Option<[f32; 2]>)> = Vec::new();
         let mut despawn_ids: Vec<UnitId> = Vec::new();
         let mut pending_bombs: Vec<(usize, [f32; 3])> = Vec::new();
 
@@ -9374,7 +9472,7 @@ impl SimWorld {
                         continue;
                     }
                     if self.units[i].waypoints.is_empty() && self.units[i].repath_cooldown <= 0.0 {
-                        repaths.push((i, target, nav_mode));
+                        repaths.push((i, target, nav_mode, None));
                     }
                 }
                 UnitOrder::DeployBridge { target } => {
@@ -9386,7 +9484,7 @@ impl SimWorld {
                         continue;
                     }
                     if self.units[i].waypoints.is_empty() && self.units[i].repath_cooldown <= 0.0 {
-                        repaths.push((i, target, nav_mode));
+                        repaths.push((i, target, nav_mode, None));
                     }
                 }
                 UnitOrder::GarrisonBuilding { building_idx } => {
@@ -9405,7 +9503,7 @@ impl SimWorld {
                             continue;
                         }
                         if self.units[i].waypoints.is_empty() && self.units[i].repath_cooldown <= 0.0 {
-                            repaths.push((i, b_xz, NavMode::Infantry));
+                            repaths.push((i, b_xz, NavMode::Infantry, None));
                         }
                     } else {
                         self.units[i].order = UnitOrder::Idle;
@@ -9431,7 +9529,7 @@ impl SimWorld {
                         if self.units[i].waypoints.is_empty()
                             || dist_xz(*self.units[i].waypoints.last().unwrap(), t_xz) > 22.0
                         {
-                            repaths.push((i, t_xz, NavMode::Infantry));
+                            repaths.push((i, t_xz, NavMode::Infantry, None));
                         }
                     } else {
                         self.units[i].order = UnitOrder::Idle;
@@ -9489,7 +9587,7 @@ impl SimWorld {
                             }
                         };
                         if (!has_los || d > eff_r * 0.90) && self.units[i].waypoints.is_empty() {
-                            repaths.push((i, t_xz, nav_mode));
+                            repaths.push((i, t_xz, nav_mode, None));
                         } else if d <= eff_r * 0.85 && has_los {
                             self.units[i].waypoints.clear();
                         }
@@ -9504,7 +9602,7 @@ impl SimWorld {
                     let d = dist_xz(cur_xz, target);
                     let max_r = self.units[i].archetype.weapon_range_m;
                     if d > max_r * 0.95 && self.units[i].waypoints.is_empty() {
-                        repaths.push((i, target, nav_mode));
+                        repaths.push((i, target, nav_mode, None));
                     } else if d <= max_r * 0.90 {
                         self.units[i].waypoints.clear();
                     }
@@ -9516,7 +9614,8 @@ impl SimWorld {
             let near_any_bridge_pop = self.nav.bridge_containing(cur_xz, 36.0, 14.0).is_some()
                 || is_on_any_bridge_deck(map, &self.temp_bridges, cur_xz[0], cur_xz[1]).is_some();
             while let Some(&wp) = self.units[i].waypoints.first() {
-                let is_inter = self.units[i].waypoints.len() > 1;
+                let next_wp_opt = self.units[i].waypoints.get(1).copied();
+                let is_inter = next_wp_opt.is_some();
                 let pop_r = if is_inf {
                     4.5
                 } else if near_any_bridge_pop {
@@ -9527,6 +9626,13 @@ impl SimWorld {
                     6.5
                 };
                 if dist_xz(cur_xz, wp) <= pop_r {
+                    if let Some(next_wp) = next_wp_opt
+                        && !is_inf
+                        && dist_xz(cur_xz, wp) > 3.0
+                        && !self.nav.segment_passable_mode(cur_xz, next_wp, nav_mode)
+                    {
+                        break;
+                    }
                     self.units[i].waypoints.remove(0);
                 } else {
                     break;
@@ -9640,8 +9746,13 @@ impl SimWorld {
                             yield_speed_mult = yield_speed_mult.min(0.25);
                         }
                     } else {
-                        sep_x += (rx / d) * push * 0.65;
-                        sep_z += (rz / d) * push * 0.65;
+                        let sep_scale = if self.units[i].stuck_timer > 0.5 {
+                            0.35
+                        } else {
+                            1.0
+                        };
+                        sep_x += (rx / d) * push * 0.65 * sep_scale;
+                        sep_z += (rz / d) * push * 0.65 * sep_scale;
                     }
                 }
             }
@@ -9821,9 +9932,9 @@ impl SimWorld {
                     } else {
                         next_x = cur_xz[0];
                         next_z = cur_xz[1];
-                        if self.units[i].repath_cooldown <= 0.0 {
+                        if self.units[i].repath_cooldown <= 0.0 && self.units[i].stuck_timer < 1.2 {
                             if let Some(&final_wp) = self.units[i].waypoints.last() {
-                                repaths.push((i, final_wp, nav_mode));
+                                repaths.push((i, final_wp, nav_mode, None));
                                 self.units[i].repath_cooldown = 1.2;
                             }
                         }
@@ -9858,9 +9969,10 @@ impl SimWorld {
                             if slid
                                 && dist_xz(cur_xz, [next_x, next_z]) < step_dist * 0.25
                                 && self.units[i].repath_cooldown <= 0.0
+                                && self.units[i].stuck_timer < 1.2
                             {
                                 if let Some(&final_wp) = self.units[i].waypoints.last() {
-                                    repaths.push((i, final_wp, nav_mode));
+                                    repaths.push((i, final_wp, nav_mode, None));
                                     self.units[i].repath_cooldown = 1.2;
                                 }
                             }
@@ -9884,9 +9996,9 @@ impl SimWorld {
                         } else {
                             next_x = cur_xz[0];
                             next_z = cur_xz[1];
-                            if self.units[i].repath_cooldown <= 0.0 {
+                            if self.units[i].repath_cooldown <= 0.0 && self.units[i].stuck_timer < 1.2 {
                                 if let Some(&final_wp) = self.units[i].waypoints.last() {
-                                    repaths.push((i, final_wp, nav_mode));
+                                    repaths.push((i, final_wp, nav_mode, None));
                                     self.units[i].repath_cooldown = 1.2;
                                 }
                             }
@@ -9895,9 +10007,9 @@ impl SimWorld {
                     Err([sx, sz]) => {
                         next_x = sx;
                         next_z = sz;
-                        if self.units[i].repath_cooldown <= 0.0 {
+                        if self.units[i].repath_cooldown <= 0.0 && self.units[i].stuck_timer < 1.2 {
                             if let Some(&final_wp) = self.units[i].waypoints.last() {
-                                repaths.push((i, final_wp, nav_mode));
+                                repaths.push((i, final_wp, nav_mode, None));
                                 self.units[i].repath_cooldown = 1.2;
                             }
                         }
@@ -9918,30 +10030,131 @@ impl SimWorld {
             };
             let old_y = self.units[i].pos[1];
 
-            let u = &mut self.units[i];
-            u.pos = [next_x, next_y, next_z];
-            u.vel = [moved_x / dt, (next_y - old_y) / dt, moved_z / dt];
-            if step_dist > 0.05 && moved_d < step_dist * 0.2 {
-                u.cur_speed_mps *= 0.35;
-            }
-            if moved_d / dt.max(1e-4) < 0.5 && yield_speed_mult > 0.2 {
-                u.stationary_sec = (u.stationary_sec + dt).min(60.0);
-                u.stuck_timer += dt;
-                if u.stuck_timer > 1.5 && u.repath_cooldown <= 0.0 {
-                    if let Some(esc) = self.nav.nearest_passable_xz_mode(cur_xz, nav_mode, 6) {
-                        u.pos[0] = cur_xz[0] + (esc[0] - cur_xz[0]).clamp(-2.5, 2.5);
-                        u.pos[2] = cur_xz[1] + (esc[1] - cur_xz[1]).clamp(-2.5, 2.5);
-                    }
-                    if let Some(&final_wp) = u.waypoints.last() {
-                        repaths.push((i, final_wp, nav_mode));
-                    }
-                    u.repath_cooldown = 1.2;
-                    u.stuck_timer = 0.0;
+            {
+                let u = &mut self.units[i];
+                u.pos = [next_x, next_y, next_z];
+                u.vel = [moved_x / dt, (next_y - old_y) / dt, moved_z / dt];
+                if step_dist > 0.05 && moved_d < step_dist * 0.2 {
+                    u.cur_speed_mps *= 0.35;
                 }
-            } else {
-                u.stationary_sec = 0.0;
-                u.stuck_timer = 0.0;
             }
+            let speed_now = moved_d / dt.max(1e-4);
+            if speed_now < 0.6 {
+                let stuck_inc = if yield_speed_mult > 0.2 {
+                    dt
+                } else if !on_bridge {
+                    dt * 0.5
+                } else {
+                    0.0
+                };
+                self.units[i].stationary_sec = (self.units[i].stationary_sec + dt).min(60.0);
+                self.units[i].stuck_timer += stuck_inc;
+                let cur_stuck = self.units[i].stuck_timer;
+                let repath_cd = self.units[i].repath_cooldown;
+                if cur_stuck >= 3.8 {
+                    // Stage 2 escalating unstuck: snap to nearest safe spot + lateral detour.
+                    let cur_p = [self.units[i].pos[0], self.units[i].pos[2]];
+                    let esc = self
+                        .nav
+                        .nearest_safe_vehicle_xz(map, &self.temp_bridges, cur_p, nav_mode, 14)
+                        .or_else(|| self.nav.nearest_passable_xz_mode(cur_p, nav_mode, 14));
+                    if let Some(esc_pt) = esc {
+                        if dist_xz(cur_p, esc_pt) <= 36.0 {
+                            let ey = sample_walkable_y_with_temp(
+                                map,
+                                &self.temp_bridges,
+                                esc_pt[0],
+                                esc_pt[1],
+                            );
+                            self.units[i].pos = [esc_pt[0], ey, esc_pt[1]];
+                        }
+                    }
+                    if self.units[i].waypoints.len() > 1 {
+                        self.units[i].waypoints.remove(0);
+                    }
+                    if let Some(&final_wp) = self.units[i].waypoints.last() {
+                        let up = [self.units[i].pos[0], self.units[i].pos[2]];
+                        let fdx = final_wp[0] - up[0];
+                        let fdz = final_wp[1] - up[1];
+                        let fl = (fdx * fdx + fdz * fdz).sqrt().max(1.0);
+                        let sign = if (((self.units[i].id.0) ^ (self.sim_time_sec as u32)) & 1) == 0 {
+                            1.0
+                        } else {
+                            -1.0
+                        };
+                        let raw_via = [
+                            (up[0] - (fdz / fl) * 55.0 * sign).clamp(6.0, map.size_m - 6.0),
+                            (up[1] + (fdx / fl) * 55.0 * sign).clamp(6.0, map.size_m - 6.0),
+                        ];
+                        let via = self.nav.nearest_safe_vehicle_xz(
+                            map,
+                            &self.temp_bridges,
+                            raw_via,
+                            nav_mode,
+                            8,
+                        );
+                        repaths.push((i, final_wp, nav_mode, via));
+                    }
+                    self.units[i].stuck_timer = 0.0;
+                    self.units[i].repath_cooldown = 2.0;
+                } else if cur_stuck >= 1.8 && repath_cd <= 0.0 {
+                    // Stage 1 unstuck: step toward nearest safe cell and repath WITHOUT clearing stuck_timer!
+                    let cur_p = [self.units[i].pos[0], self.units[i].pos[2]];
+                    if let Some(esc) = self
+                        .nav
+                        .nearest_safe_vehicle_xz(map, &self.temp_bridges, cur_p, nav_mode, 10)
+                    {
+                        let edx = esc[0] - cur_p[0];
+                        let edz = esc[1] - cur_p[1];
+                        let ed = (edx * edx + edz * edz).sqrt();
+                        if ed > 0.1 {
+                            let step = ed.min(5.5);
+                            let sx = (cur_p[0] + edx / ed * step).clamp(4.0, map.size_m - 4.0);
+                            let sz = (cur_p[1] + edz / ed * step).clamp(4.0, map.size_m - 4.0);
+                            let safe_step = is_inf
+                                || !self.nav.any_building_overlaps_xz(
+                                    map,
+                                    sx,
+                                    sz,
+                                    VEHICLE_BUILDING_PAD_M,
+                                )
+                                || dist_xz([sx, sz], esc) < ed;
+                            if safe_step {
+                                let sy = sample_walkable_y_with_temp(
+                                    map,
+                                    &self.temp_bridges,
+                                    sx,
+                                    sz,
+                                );
+                                self.units[i].pos = [sx, sy, sz];
+                            }
+                        }
+                    }
+                    if self.units[i].waypoints.len() > 1 {
+                        let wp0 = self.units[i].waypoints[0];
+                        let cur_now = [self.units[i].pos[0], self.units[i].pos[2]];
+                        if dist_xz(cur_now, wp0) < 16.0
+                            || (!is_inf
+                                && self.nav.any_building_overlaps_xz(
+                                    map,
+                                    wp0[0],
+                                    wp0[1],
+                                    VEHICLE_BUILDING_PAD_M,
+                                ))
+                        {
+                            self.units[i].waypoints.remove(0);
+                        }
+                    }
+                    if let Some(&final_wp) = self.units[i].waypoints.last() {
+                        repaths.push((i, final_wp, nav_mode, None));
+                    }
+                    self.units[i].repath_cooldown = 1.5;
+                }
+            } else if speed_now >= 0.8 {
+                self.units[i].stationary_sec = 0.0;
+                self.units[i].stuck_timer = 0.0;
+            }
+            let u = &mut self.units[i];
             if u.archetype.fuel_capacity > 0.0 {
                 u.fuel = (u.fuel - moved_d * 0.025).max(0.0);
             }
@@ -10018,10 +10231,25 @@ impl SimWorld {
             self.units[ui].waypoints.clear();
         }
 
-        // Apply deferred repaths.
-        for (ui, goal, mode) in repaths {
+        // Apply deferred repaths (supporting optional lateral detour leg for Stage-2 unstuck).
+        for (ui, goal, mode, via) in repaths {
             let start = [self.units[ui].pos[0], self.units[ui].pos[2]];
-            let path = self.nav.find_path_mode(start, goal, mode);
+            let path = if let Some(detour_pt) = via {
+                let mut leg1 = self.nav.find_path_mode(start, detour_pt, mode);
+                let leg2 = self.nav.find_path_mode(detour_pt, goal, mode);
+                if let (Some(&last1), Some(&first2)) = (leg1.last(), leg2.first()) {
+                    if dist_xz(last1, first2) < 4.0 {
+                        leg1.extend(leg2.into_iter().skip(1));
+                    } else {
+                        leg1.extend(leg2);
+                    }
+                } else {
+                    leg1.extend(leg2);
+                }
+                leg1
+            } else {
+                self.nav.find_path_mode(start, goal, mode)
+            };
             self.units[ui].waypoints = path;
         }
 
@@ -13324,10 +13552,16 @@ fn compute_lead_pos(
 }
 
 fn is_steep_cliff_only(map: &MapData, x: f32, z: f32) -> bool {
+    let sidx = map.surface_index(x, z);
+    let on_road = map.road_mask[sidx] > 24
+        || matches!(
+            map.terrain_kind[sidx],
+            TerrainKind::AsphaltRoad | TerrainKind::DirtTrack | TerrainKind::BridgeDeck
+        );
     let n = map.sample_normal(x, z);
     let ny = n[1].clamp(0.001, 1.0);
     let slope = (n[0] * n[0] + n[2] * n[2]).sqrt() / ny;
-    slope > 0.56
+    slope > if on_road { 0.95 } else { 0.56 }
 }
 
 /// Finds the shortest valid bank-to-bank bridge span (`18..=135m` across water with gentle dry banks).
@@ -13434,7 +13668,12 @@ fn is_water_or_steep_cliff(map: &MapData, x: f32, z: f32) -> bool {
     let n = map.sample_normal(x, z);
     let ny = n[1].clamp(0.001, 1.0);
     let slope = (n[0] * n[0] + n[2] * n[2]).sqrt() / ny;
-    slope > 0.48
+    let on_road = map.road_mask[sidx] > 24
+        || matches!(
+            terrain,
+            TerrainKind::AsphaltRoad | TerrainKind::DirtTrack | TerrainKind::BridgeDeck
+        );
+    slope > if on_road { 0.95 } else { 0.48 }
 }
 
 fn classify_primary_projectile(arch: &UnitArchetype) -> ProjectileKind {
@@ -17011,6 +17250,130 @@ mod tests {
             )
             .is_none(),
             "Thick forest canopy (100m, Blocked/Obscured < 0.28) must block direct-fire can_engage"
+        );
+    }
+
+    #[test]
+    fn vehicle_nav_traverses_steep_graded_road_and_unstucks_from_building_corner() {
+        let (deu, rus) = load_test_nations();
+
+        // (a) Graded road with slope ~0.65 (> off-road limit 0.48) must be passable for vehicles.
+        let mut rmap = MapData::flat(91, 1024.0, 129, 256, 10.0);
+        for iz in 0..rmap.height_res {
+            for ix in 0..rmap.height_res {
+                let x = ix as f32 * rmap.height_spacing();
+                let y = if x <= 500.0 {
+                    10.0
+                } else if x >= 540.0 {
+                    36.0
+                } else {
+                    10.0 + ((x - 500.0) / 40.0) * 26.0
+                };
+                rmap.heights[(iz * rmap.height_res + ix) as usize] = y;
+            }
+        }
+        for iz in 0..rmap.surface_res {
+            for ix in 0..rmap.surface_res {
+                let z = (iz as f32 + 0.5) * (rmap.size_m / rmap.surface_res as f32);
+                if (z - 512.0).abs() <= 24.0 {
+                    let idx = (iz * rmap.surface_res + ix) as usize;
+                    rmap.terrain_kind[idx] = TerrainKind::AsphaltRoad;
+                    rmap.road_mask[idx] = 220;
+                }
+            }
+        }
+        assert!(
+            !is_water_or_steep_cliff(&rmap, 520.0, 512.0),
+            "Graded road with slope ~0.65 must be passable"
+        );
+        assert!(
+            is_water_or_steep_cliff(&rmap, 520.0, 300.0),
+            "Off-road cliff with slope ~0.65 must remain impassable"
+        );
+        let rgrid = BuildingGrid::build(&rmap);
+        let mut rw = SimWorld::empty(&rmap, NationId::Germany, deu.clone(), rus.clone(), 910, false, false);
+        let leo_arch = find_archetype(&rw.deu_cfg, UnitRole::MainBattleTank);
+        let lid = rw.spawn_unit(
+            &rmap,
+            PlatoonId(1),
+            NationId::Germany,
+            leo_arch.clone(),
+            "Leo-Road".to_string(),
+            [470.0, 512.0],
+            PI * 0.5,
+        );
+        rw.issue_move_formation(&rmap, &[lid], [585.0, 512.0], OrderMoveMode::Move);
+        for _ in 0..220 {
+            rw.step(0.1, &rmap, &rgrid);
+        }
+        let leo_road_x = rw.find_unit(lid).unwrap().pos[0];
+        assert!(
+            leo_road_x > 550.0,
+            "Vehicle must traverse steep graded road without freezing (x={leo_road_x})"
+        );
+
+        // (b) Vehicle wedged next to rotated buildings must trigger escalating unstuck and never penetrate OBBs.
+        let mut bmap = MapData::flat(92, 1024.0, 129, 256, 10.0);
+        bmap.buildings.push(Building {
+            pos: [512.0, 10.0, 504.0],
+            size: [14.0, 12.0, 26.0],
+            yaw: 0.35,
+            kind: BuildingKind::AltstadtRowhouse,
+            wall_color: [0.8, 0.78, 0.74],
+            roof_color: [0.55, 0.25, 0.2],
+            max_garrison_squads: 2,
+        });
+        bmap.buildings.push(Building {
+            pos: [524.0, 10.0, 520.0],
+            size: [22.0, 12.0, 12.0],
+            yaw: -0.35,
+            kind: BuildingKind::IndustrialWarehouse,
+            wall_color: [0.7, 0.7, 0.7],
+            roof_color: [0.35, 0.35, 0.35],
+            max_garrison_squads: 2,
+        });
+        let bgrid = BuildingGrid::build(&bmap);
+        let mut bw = SimWorld::empty(&bmap, NationId::Germany, deu, rus, 920, false, false);
+        let wid = bw.spawn_unit(
+            &bmap,
+            PlatoonId(2),
+            NationId::Germany,
+            leo_arch,
+            "Leo-Corner".to_string(),
+            [498.0, 508.0],
+            PI * 0.5,
+        );
+        // Force a bad initial waypoint directly inside the building so obstacle slide + unstuck must recover it.
+        if let Some(u) = bw.find_unit_mut(wid) {
+            u.order = UnitOrder::MoveTo {
+                target: [580.0, 512.0],
+            };
+            u.waypoints = vec![[512.0, 504.0], [580.0, 512.0]];
+        }
+        let mut max_stuck = 0.0f32;
+        for _ in 0..240 {
+            bw.step(0.1, &bmap, &bgrid);
+            let u = bw.find_unit(wid).unwrap();
+            max_stuck = max_stuck.max(u.stuck_timer);
+            assert!(
+                !bw.nav.any_building_overlaps_xz(&bmap, u.pos[0], u.pos[2], 0.1),
+                "Unstuck vehicle must never penetrate building OBB at ({:.1}, {:.1})",
+                u.pos[0],
+                u.pos[2]
+            );
+        }
+        let final_u = bw.find_unit(wid).unwrap();
+        assert!(
+            max_stuck < 4.5,
+            "Escalating unstuck must prevent stuck_timer from climbing indefinitely (max={max_stuck})"
+        );
+        assert!(
+            final_u.pos[0] > 530.0,
+            "Vehicle must escape building corner and reach destination side (x={:.1}, z={:.1}, wp={:?}, order={:?})",
+            final_u.pos[0],
+            final_u.pos[2],
+            final_u.waypoints,
+            final_u.order
         );
     }
 }
